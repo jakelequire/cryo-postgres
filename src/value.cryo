@@ -1,0 +1,66 @@
+///! Column values. `ValueRef` is one column of one row, borrowed from the
+///! result it was read from; `Value` owns a value of any type, read by the
+///! column's type.
+
+namespace Postgres::value;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::fmt::display::{ Debug };
+
+import Postgres::types::{ Type };
+
+/// One column of one row, borrowed from its result: the column's type and
+/// the value as the server wrote it in text, or `None` for NULL. It is
+/// valid as long as the `Rows` it came from; `FromSql` reads it as a Cryo
+/// value.
+public type struct ValueRef {
+    private value_type: Type;
+    private text: Option<Str>;
+
+    internal static new(value_type: Type, text: Option<Str>) -> ValueRef {
+        return ValueRef { value_type: value_type, text: text };
+    }
+
+    /// The column's type.
+    public value_type(&this) -> Type {
+        return this.value_type;
+    }
+
+    /// Whether the value is NULL.
+    public is_null(&this) -> boolean {
+        return this.text.is_none();
+    }
+
+    /// The value as the server wrote it in text (`"42"`, `"t"`,
+    /// `"2026-12-09 22:15:00+00"`, `"\x0a0b"` for bytes), or `None` for
+    /// NULL.
+    public text(&this) -> Option<Str> {
+        return this.text;
+    }
+}
+
+/// A value of any type, owned. Read from a column, it takes the form the
+/// column's type has: `boolean` as `Boolean`, the integer types as
+/// `Integer`, `real` and `double precision` as `Real`, `bytea` as `Bytes`,
+/// and every other type as its `Text`. Bound as a parameter, each form is
+/// sent as the matching type.
+public type enum Value with [Eq, Clone, Debug] {
+    Null;
+    Boolean(boolean);
+    Integer(i64);
+    Real(f64);
+    Text(String);
+    Bytes(Array<u8>);
+}
+
+implement enum Value {
+    /// Whether this is `Null`.
+    public is_null(&this) -> boolean {
+        return match (this) {
+            Value::Null => { true }
+            _ => { false }
+        };
+    }
+}

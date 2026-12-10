@@ -1,0 +1,527 @@
+///! What can go wrong: `PostgresError`, the error every fallible call of
+///! this library returns; `DbError`, an error the server reported, with
+///! every field it sent; and `SqlState`, the five-character code that
+///! names the kind of server error.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, PostgresError, SqlState };
+///! import std::collections::str::{ Str };
+///!
+///! // Add a user; `false` when the name is taken.
+///! function add_user(db: &Connection, name: Str) -> Result<boolean, PostgresError> {
+///!     match (db.execute("insert into users(name) values ($1)", [&name])) {
+///!         Result::Ok(_) => { return Result::Ok(true); }
+///!         Result::Err(error) => {
+///!             if (error.code() == Option::Some(SqlState::UNIQUE_VIOLATION)) {
+///!                 return Result::Ok(false);
+///!             }
+///!             return Result::Err(error);
+///!         }
+///!     }
+///! }
+///! ```
+
+namespace Postgres::error;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::core::hash::{ Hash };
+import std::fmt::error::{ FormatError };
+import std::core::error::{ Error };
+
+import Postgres::ffi;
+import Postgres::types::{ Type };
+
+/// A SQLSTATE: the five-character code the server gives every error, such
+/// as `23505` for a unique violation. The first two characters are the
+/// error's class (`23`, integrity constraint violation). The constants name
+/// the codes most often handled; `SqlState::from_code` reads any other.
+public type struct SqlState with [Eq, Clone, Hash] {
+    // The five ASCII characters, first one highest.
+    private packed: u64;
+
+    /// `00000`, successful_completion.
+    const SUCCESSFUL_COMPLETION: SqlState = SqlState { packed: 0x3030303030 };
+    /// `01000`, warning.
+    const WARNING: SqlState = SqlState { packed: 0x3031303030 };
+    /// `02000`, no_data.
+    const NO_DATA: SqlState = SqlState { packed: 0x3032303030 };
+    /// `08000`, connection_exception.
+    const CONNECTION_EXCEPTION: SqlState = SqlState { packed: 0x3038303030 };
+    /// `08003`, connection_does_not_exist.
+    const CONNECTION_DOES_NOT_EXIST: SqlState = SqlState { packed: 0x3038303033 };
+    /// `08006`, connection_failure.
+    const CONNECTION_FAILURE: SqlState = SqlState { packed: 0x3038303036 };
+    /// `08001`, sqlclient_unable_to_establish_sqlconnection.
+    const SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION: SqlState = SqlState { packed: 0x3038303031 };
+    /// `08P01`, protocol_violation.
+    const PROTOCOL_VIOLATION: SqlState = SqlState { packed: 0x3038503031 };
+    /// `0A000`, feature_not_supported.
+    const FEATURE_NOT_SUPPORTED: SqlState = SqlState { packed: 0x3041303030 };
+    /// `21000`, cardinality_violation.
+    const CARDINALITY_VIOLATION: SqlState = SqlState { packed: 0x3231303030 };
+    /// `22000`, data_exception.
+    const DATA_EXCEPTION: SqlState = SqlState { packed: 0x3232303030 };
+    /// `22001`, string_data_right_truncation.
+    const STRING_DATA_RIGHT_TRUNCATION: SqlState = SqlState { packed: 0x3232303031 };
+    /// `22004`, null_value_not_allowed.
+    const NULL_VALUE_NOT_ALLOWED: SqlState = SqlState { packed: 0x3232303034 };
+    /// `22007`, invalid_datetime_format.
+    const INVALID_DATETIME_FORMAT: SqlState = SqlState { packed: 0x3232303037 };
+    /// `22008`, datetime_field_overflow.
+    const DATETIME_FIELD_OVERFLOW: SqlState = SqlState { packed: 0x3232303038 };
+    /// `22003`, numeric_value_out_of_range.
+    const NUMERIC_VALUE_OUT_OF_RANGE: SqlState = SqlState { packed: 0x3232303033 };
+    /// `22012`, division_by_zero.
+    const DIVISION_BY_ZERO: SqlState = SqlState { packed: 0x3232303132 };
+    /// `22021`, character_not_in_repertoire.
+    const CHARACTER_NOT_IN_REPERTOIRE: SqlState = SqlState { packed: 0x3232303231 };
+    /// `22023`, invalid_parameter_value.
+    const INVALID_PARAMETER_VALUE: SqlState = SqlState { packed: 0x3232303233 };
+    /// `22P02`, invalid_text_representation.
+    const INVALID_TEXT_REPRESENTATION: SqlState = SqlState { packed: 0x3232503032 };
+    /// `22P03`, invalid_binary_representation.
+    const INVALID_BINARY_REPRESENTATION: SqlState = SqlState { packed: 0x3232503033 };
+    /// `23000`, integrity_constraint_violation.
+    const INTEGRITY_CONSTRAINT_VIOLATION: SqlState = SqlState { packed: 0x3233303030 };
+    /// `23001`, restrict_violation.
+    const RESTRICT_VIOLATION: SqlState = SqlState { packed: 0x3233303031 };
+    /// `23502`, not_null_violation.
+    const NOT_NULL_VIOLATION: SqlState = SqlState { packed: 0x3233353032 };
+    /// `23503`, foreign_key_violation.
+    const FOREIGN_KEY_VIOLATION: SqlState = SqlState { packed: 0x3233353033 };
+    /// `23505`, unique_violation.
+    const UNIQUE_VIOLATION: SqlState = SqlState { packed: 0x3233353035 };
+    /// `23514`, check_violation.
+    const CHECK_VIOLATION: SqlState = SqlState { packed: 0x3233353134 };
+    /// `23P01`, exclusion_violation.
+    const EXCLUSION_VIOLATION: SqlState = SqlState { packed: 0x3233503031 };
+    /// `24000`, invalid_cursor_state.
+    const INVALID_CURSOR_STATE: SqlState = SqlState { packed: 0x3234303030 };
+    /// `25000`, invalid_transaction_state.
+    const INVALID_TRANSACTION_STATE: SqlState = SqlState { packed: 0x3235303030 };
+    /// `25001`, active_sql_transaction.
+    const ACTIVE_SQL_TRANSACTION: SqlState = SqlState { packed: 0x3235303031 };
+    /// `25006`, read_only_sql_transaction.
+    const READ_ONLY_SQL_TRANSACTION: SqlState = SqlState { packed: 0x3235303036 };
+    /// `25P01`, no_active_sql_transaction.
+    const NO_ACTIVE_SQL_TRANSACTION: SqlState = SqlState { packed: 0x3235503031 };
+    /// `25P02`, in_failed_sql_transaction.
+    const IN_FAILED_SQL_TRANSACTION: SqlState = SqlState { packed: 0x3235503032 };
+    /// `26000`, invalid_sql_statement_name.
+    const INVALID_SQL_STATEMENT_NAME: SqlState = SqlState { packed: 0x3236303030 };
+    /// `28000`, invalid_authorization_specification.
+    const INVALID_AUTHORIZATION_SPECIFICATION: SqlState = SqlState { packed: 0x3238303030 };
+    /// `28P01`, invalid_password.
+    const INVALID_PASSWORD: SqlState = SqlState { packed: 0x3238503031 };
+    /// `3D000`, invalid_catalog_name.
+    const INVALID_CATALOG_NAME: SqlState = SqlState { packed: 0x3344303030 };
+    /// `3F000`, invalid_schema_name.
+    const INVALID_SCHEMA_NAME: SqlState = SqlState { packed: 0x3346303030 };
+    /// `40000`, transaction_rollback.
+    const TRANSACTION_ROLLBACK: SqlState = SqlState { packed: 0x3430303030 };
+    /// `40001`, serialization_failure.
+    const SERIALIZATION_FAILURE: SqlState = SqlState { packed: 0x3430303031 };
+    /// `40P01`, deadlock_detected.
+    const DEADLOCK_DETECTED: SqlState = SqlState { packed: 0x3430503031 };
+    /// `42000`, syntax_error_or_access_rule_violation.
+    const SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: SqlState = SqlState { packed: 0x3432303030 };
+    /// `42601`, syntax_error.
+    const SYNTAX_ERROR: SqlState = SqlState { packed: 0x3432363031 };
+    /// `42501`, insufficient_privilege.
+    const INSUFFICIENT_PRIVILEGE: SqlState = SqlState { packed: 0x3432353031 };
+    /// `42701`, duplicate_column.
+    const DUPLICATE_COLUMN: SqlState = SqlState { packed: 0x3432373031 };
+    /// `42702`, ambiguous_column.
+    const AMBIGUOUS_COLUMN: SqlState = SqlState { packed: 0x3432373032 };
+    /// `42703`, undefined_column.
+    const UNDEFINED_COLUMN: SqlState = SqlState { packed: 0x3432373033 };
+    /// `42704`, undefined_object.
+    const UNDEFINED_OBJECT: SqlState = SqlState { packed: 0x3432373034 };
+    /// `42710`, duplicate_object.
+    const DUPLICATE_OBJECT: SqlState = SqlState { packed: 0x3432373130 };
+    /// `42804`, datatype_mismatch.
+    const DATATYPE_MISMATCH: SqlState = SqlState { packed: 0x3432383034 };
+    /// `42846`, cannot_coerce.
+    const CANNOT_COERCE: SqlState = SqlState { packed: 0x3432383436 };
+    /// `42883`, undefined_function.
+    const UNDEFINED_FUNCTION: SqlState = SqlState { packed: 0x3432383833 };
+    /// `42P01`, undefined_table.
+    const UNDEFINED_TABLE: SqlState = SqlState { packed: 0x3432503031 };
+    /// `42P02`, undefined_parameter.
+    const UNDEFINED_PARAMETER: SqlState = SqlState { packed: 0x3432503032 };
+    /// `42P04`, duplicate_database.
+    const DUPLICATE_DATABASE: SqlState = SqlState { packed: 0x3432503034 };
+    /// `42P06`, duplicate_schema.
+    const DUPLICATE_SCHEMA: SqlState = SqlState { packed: 0x3432503036 };
+    /// `42P07`, duplicate_table.
+    const DUPLICATE_TABLE: SqlState = SqlState { packed: 0x3432503037 };
+    /// `42P18`, indeterminate_datatype.
+    const INDETERMINATE_DATATYPE: SqlState = SqlState { packed: 0x3432503138 };
+    /// `53000`, insufficient_resources.
+    const INSUFFICIENT_RESOURCES: SqlState = SqlState { packed: 0x3533303030 };
+    /// `53100`, disk_full.
+    const DISK_FULL: SqlState = SqlState { packed: 0x3533313030 };
+    /// `53200`, out_of_memory.
+    const OUT_OF_MEMORY: SqlState = SqlState { packed: 0x3533323030 };
+    /// `53300`, too_many_connections.
+    const TOO_MANY_CONNECTIONS: SqlState = SqlState { packed: 0x3533333030 };
+    /// `54000`, program_limit_exceeded.
+    const PROGRAM_LIMIT_EXCEEDED: SqlState = SqlState { packed: 0x3534303030 };
+    /// `55000`, object_not_in_prerequisite_state.
+    const OBJECT_NOT_IN_PREREQUISITE_STATE: SqlState = SqlState { packed: 0x3535303030 };
+    /// `55006`, object_in_use.
+    const OBJECT_IN_USE: SqlState = SqlState { packed: 0x3535303036 };
+    /// `55P03`, lock_not_available.
+    const LOCK_NOT_AVAILABLE: SqlState = SqlState { packed: 0x3535503033 };
+    /// `57000`, operator_intervention.
+    const OPERATOR_INTERVENTION: SqlState = SqlState { packed: 0x3537303030 };
+    /// `57014`, query_canceled.
+    const QUERY_CANCELED: SqlState = SqlState { packed: 0x3537303134 };
+    /// `57P01`, admin_shutdown.
+    const ADMIN_SHUTDOWN: SqlState = SqlState { packed: 0x3537503031 };
+    /// `57P02`, crash_shutdown.
+    const CRASH_SHUTDOWN: SqlState = SqlState { packed: 0x3537503032 };
+    /// `57P03`, cannot_connect_now.
+    const CANNOT_CONNECT_NOW: SqlState = SqlState { packed: 0x3537503033 };
+    /// `58000`, system_error.
+    const SYSTEM_ERROR: SqlState = SqlState { packed: 0x3538303030 };
+    /// `P0001`, raise_exception.
+    const RAISE_EXCEPTION: SqlState = SqlState { packed: 0x5030303031 };
+    /// `P0002`, no_data_found.
+    const NO_DATA_FOUND: SqlState = SqlState { packed: 0x5030303032 };
+    /// `P0003`, too_many_rows.
+    const TOO_MANY_ROWS: SqlState = SqlState { packed: 0x5030303033 };
+    /// `XX000`, internal_error.
+    const INTERNAL_ERROR: SqlState = SqlState { packed: 0x5858303030 };
+
+    /// The SQLSTATE spelled `code`, or `None` when `code` is not five
+    /// ASCII digits and capital letters.
+    public static from_code(code: Str) -> Option<SqlState> {
+        if (code.length() != 5) {
+            return Option::None;
+        }
+        mut packed: u64 = 0;
+        for (byte in code.as_bytes()) {
+            if (!(byte.is_digit() || (byte >= 'A' as u8 && byte <= 'Z' as u8))) {
+                return Option::None;
+            }
+            packed = (packed << 8) | (byte as u64);
+        }
+        return Option::Some(SqlState { packed: packed });
+    }
+
+    /// The five characters: `"23505"`.
+    public code(&this) -> String {
+        mut text: String = String::with_capacity(5);
+        mut shift: u64 = 32;
+        loop {
+            text.push_byte(((this.packed >> shift) & 255) as u8);
+            if (shift == 0) {
+                break;
+            }
+            shift = shift - 8;
+        }
+        return text;
+    }
+
+    /// The class this code belongs to, as its own code: the first two
+    /// characters followed by `000`. `UNIQUE_VIOLATION.class()` is
+    /// `INTEGRITY_CONSTRAINT_VIOLATION`.
+    public class(&this) -> SqlState {
+        return SqlState { packed: (this.packed & 0xFFFF000000) | 0x303030 };
+    }
+}
+
+implement trait Display for struct SqlState {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.code().as_str());
+    }
+}
+
+implement trait Debug for struct SqlState {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"SqlState({this.code()})");
+    }
+}
+
+/// An error the server reported, with every field it sent. Which of the
+/// optional fields are present depends on the error: a constraint violation
+/// names its table and constraint, a syntax error its position.
+public type struct DbError with [Eq, Clone, Debug] {
+    private severity: String;
+    private code: SqlState;
+    private message: String;
+    private detail: Option<String>;
+    private hint: Option<String>;
+    private position: Option<i32>;
+    private context: Option<String>;
+    private schema: Option<String>;
+    private table: Option<String>;
+    private column: Option<String>;
+    private datatype: Option<String>;
+    private constraint: Option<String>;
+
+    // The error in a failed result.
+    internal static from_result(result: const ffi::PGresult*) -> DbError {
+        const position: Option<i32> = match (DbError::field(result, ffi::PG_DIAG_STATEMENT_POSITION)) {
+            Option::Some(text) => { text.as_str().parse::<i32>().ok() }
+            Option::None => { Option::None }
+        };
+        const code: SqlState = match (DbError::field(result, ffi::PG_DIAG_SQLSTATE)) {
+            Option::Some(text) => { SqlState::from_code(text.as_str()).unwrap_or(SqlState::INTERNAL_ERROR) }
+            Option::None => { SqlState::INTERNAL_ERROR }
+        };
+        // The non-localized severity is always English (`ERROR`, `FATAL`);
+        // servers before 9.6 send only the localized one.
+        mut severity: Option<String> = DbError::field(result, ffi::PG_DIAG_SEVERITY_NONLOCALIZED);
+        if (severity.is_none()) {
+            severity = DbError::field(result, ffi::PG_DIAG_SEVERITY);
+        }
+        mut message: Option<String> = DbError::field(result, ffi::PG_DIAG_MESSAGE_PRIMARY);
+        if (message.is_none()) {
+            // An error libpq made itself (the connection was lost) has no
+            // fields, only its whole message.
+            message = Option::Some(trimmed(ffi::PQresultErrorMessage(result)));
+        }
+        return DbError {
+            severity: severity.unwrap_or(String::from("ERROR")),
+            code: code,
+            message: message.unwrap(),
+            detail: DbError::field(result, ffi::PG_DIAG_MESSAGE_DETAIL),
+            hint: DbError::field(result, ffi::PG_DIAG_MESSAGE_HINT),
+            position: position,
+            context: DbError::field(result, ffi::PG_DIAG_CONTEXT),
+            schema: DbError::field(result, ffi::PG_DIAG_SCHEMA_NAME),
+            table: DbError::field(result, ffi::PG_DIAG_TABLE_NAME),
+            column: DbError::field(result, ffi::PG_DIAG_COLUMN_NAME),
+            datatype: DbError::field(result, ffi::PG_DIAG_DATATYPE_NAME),
+            constraint: DbError::field(result, ffi::PG_DIAG_CONSTRAINT_NAME),
+        };
+    }
+
+    private static field(result: const ffi::PGresult*, code: char) -> Option<String> {
+        const text: i8* = ffi::PQresultErrorField(result, code as i32);
+        if (text == null) {
+            return Option::None;
+        }
+        return Option::Some(String::from_string(text as string));
+    }
+
+    /// `ERROR`, `FATAL` or `PANIC`: how bad the error is, always in English.
+    public severity(&this) -> Str {
+        return this.severity.as_str();
+    }
+
+    /// The SQLSTATE naming the kind of error.
+    public code(&this) -> SqlState {
+        return this.code;
+    }
+
+    /// The primary message: one line, without a final period.
+    public message(&this) -> Str {
+        return this.message.as_str();
+    }
+
+    /// More about the error, when the server gave more.
+    public detail(&this) -> Option<Str> {
+        return this.detail.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// A suggestion of what to do about it.
+    public hint(&this) -> Option<Str> {
+        return this.hint.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// Where in the SQL the error is: a character position from 1.
+    public position(&this) -> Option<i32> {
+        return this.position;
+    }
+
+    /// Where the error happened, as a call stack: the function and line of
+    /// a procedural function, or the query that ran it.
+    public context(&this) -> Option<Str> {
+        return this.context.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// The schema of the object the error is about.
+    public schema(&this) -> Option<Str> {
+        return this.schema.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// The table the error is about.
+    public table(&this) -> Option<Str> {
+        return this.table.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// The column the error is about.
+    public column(&this) -> Option<Str> {
+        return this.column.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// The data type the error is about.
+    public datatype(&this) -> Option<Str> {
+        return this.datatype.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+
+    /// The constraint the error is about: the name of the unique index, the
+    /// foreign key or the check that refused a change.
+    public constraint(&this) -> Option<Str> {
+        return this.constraint.as_reference().map((text: &String) -> Str { return text.as_str(); });
+    }
+}
+
+implement trait Display for struct DbError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write(f"{this.severity}: {this.message} (SQLSTATE {this.code})")?;
+        match (this.detail()) {
+            Option::Some(detail) => { f.write(f"\nDETAIL: {detail}")?; }
+            Option::None => { }
+        }
+        match (this.hint()) {
+            Option::Some(hint) => { f.write(f"\nHINT: {hint}")?; }
+            Option::None => { }
+        }
+        return Result::Ok(());
+    }
+}
+
+implement trait Error for struct DbError { }
+
+/// Why a column's value could not be read as the type asked for.
+public type enum FromSqlError with [Eq, Clone, Debug] {
+    /// The value is NULL and the type is not an `Option`.
+    UnexpectedNull;
+    /// The column's type is not one this type is read from: a `text`
+    /// column read as an `i64`, or an `int8` read as a `boolean`.
+    InvalidType(Type);
+    /// A number does not fit the type asked for: 300 read as a `u8`. The
+    /// value is as the server sent it.
+    OutOfRange(String);
+    /// The server's text for the value could not be read: the text.
+    InvalidValue(String);
+}
+
+implement trait Display for enum FromSqlError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            FromSqlError::UnexpectedNull => { f.write_str("the value is NULL; read it as an Option") }
+            FromSqlError::InvalidType(found) => { f.write(f"cannot read a {found} value as this type") }
+            FromSqlError::OutOfRange(value) => { f.write(f"{value} is out of the type's range") }
+            FromSqlError::InvalidValue(value) => { f.write(f"cannot read `{value}`") }
+        };
+    }
+}
+
+implement trait Error for enum FromSqlError { }
+
+/// The error of every fallible call in this library.
+public type enum PostgresError with [Eq, Clone, Debug] {
+    /// The server reported an error: a constraint violation, a syntax
+    /// error, a serialization failure. `code` names its SQLSTATE.
+    Database(DbError);
+    /// The connection could not be made, or was lost: libpq's message.
+    Connection(String);
+    /// Text given to the library (a connection string, SQL, a parameter,
+    /// a channel name) holds a NUL byte, which PostgreSQL text cannot.
+    ContainsNul(String);
+    /// The statement has a different number of parameters than were given:
+    /// the number it has, then the number given.
+    ParameterCountMismatch(i32, i32);
+    /// A value cannot be sent as its parameter's type: the parameter's
+    /// position from 1 and its type, as the server decided it.
+    ParameterType(i32, Type);
+    /// A number is outside the range of its parameter's type: the
+    /// parameter's position from 1 and its type.
+    ParameterOutOfRange(i32, Type);
+    /// A column index is negative, or past the result's last column.
+    InvalidColumnIndex(i32);
+    /// The result has no column of this name.
+    InvalidColumnName(String);
+    /// The value in a column could not be read as the type asked for: the
+    /// column's index and why.
+    ColumnConversion(i32, FromSqlError);
+    /// A query that should have produced a row produced none.
+    QueryReturnedNoRows;
+    /// COMMIT found that a statement in the transaction had failed, so the
+    /// server rolled the transaction back and nothing was committed.
+    RolledBack;
+    /// The server answered with something the call does not handle, such
+    /// as a COPY started by `execute`: what it answered.
+    UnexpectedResult(String);
+}
+
+implement enum PostgresError {
+    /// The error held by `result`, a failed result of `connection`.
+    internal static from_result(result: const ffi::PGresult*) -> PostgresError {
+        // A result that carries no SQLSTATE is one libpq made itself, for a
+        // connection that failed or a message it could not read.
+        if (ffi::PQresultErrorField(result, ffi::PG_DIAG_SQLSTATE as i32) == null) {
+            return PostgresError::Connection(trimmed(ffi::PQresultErrorMessage(result)));
+        }
+        return PostgresError::Database(DbError::from_result(result));
+    }
+
+    /// The connection's current error: libpq's message.
+    internal static from_connection(connection: const ffi::PGconn*) -> PostgresError {
+        return PostgresError::Connection(trimmed(ffi::PQerrorMessage(connection)));
+    }
+
+    /// The SQLSTATE of a server error, or `None` when the error is not the
+    /// server's (a lost connection, a bad column name, a missing row).
+    public code(&this) -> Option<SqlState> {
+        return match (this) {
+            PostgresError::Database(error) => { Option::Some(error.code()) }
+            _ => { Option::None }
+        };
+    }
+
+    /// The server's error, when the server reported it.
+    public as_database_error(&this) -> Option<&DbError> {
+        return match (this) {
+            PostgresError::Database(error) => { Option::Some(&error) }
+            _ => { Option::None }
+        };
+    }
+
+    /// Whether this is a server error of SQLSTATE class 40, transaction
+    /// rollback (a serialization failure or a deadlock): the transaction
+    /// can be run again and may succeed.
+    public is_transient(&this) -> boolean {
+        return match (this.code()) {
+            Option::Some(code) => { code.class() == SqlState::TRANSACTION_ROLLBACK }
+            Option::None => { false }
+        };
+    }
+}
+
+implement trait Display for enum PostgresError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            PostgresError::Database(error) => { f.write(f"{error}") }
+            PostgresError::Connection(message) => { f.write(f"connection error: {message}") }
+            PostgresError::ContainsNul(text) => { f.write(f"`{text}` holds a NUL byte") }
+            PostgresError::ParameterCountMismatch(expected, given) => { f.write(f"the statement has {expected} parameters, and {given} were given") }
+            PostgresError::ParameterType(position, parameter_type) => { f.write(f"parameter ${position} is {parameter_type}, and the value given cannot be sent as one") }
+            PostgresError::ParameterOutOfRange(position, parameter_type) => { f.write(f"the value of parameter ${position} is out of the range of {parameter_type}") }
+            PostgresError::InvalidColumnIndex(index) => { f.write(f"no column at index {index}") }
+            PostgresError::InvalidColumnName(name) => { f.write(f"no column named `{name}`") }
+            PostgresError::ColumnConversion(index, reason) => { f.write(f"column {index}: {reason}") }
+            PostgresError::QueryReturnedNoRows => { f.write_str("the query returned no rows") }
+            PostgresError::RolledBack => { f.write_str("a statement in the transaction failed, so it was rolled back, not committed") }
+            PostgresError::UnexpectedResult(what) => { f.write(f"unexpected result from the server: {what}") }
+        };
+    }
+}
+
+implement trait Error for enum PostgresError { }
+
+// libpq's messages end in a newline, and may be several lines; the last
+// newline is dropped.
+internal function trimmed(text: i8*) -> String {
+    if (text == null) {
+        return String::new();
+    }
+    return String::from_str(Str::new(text as string).trim_end());
+}

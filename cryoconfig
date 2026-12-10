@@ -1,12 +1,20 @@
 [project]
-project_name = "."
+project_name = "cryo-postgres"
 output_dir = "build"
 
 [lib]
-name = "."
+name = "cryo-postgres"
 source_dir = "src"
 version = "0.1.0"
 
 [compiler]
+
+[link.windows]
+static = ["native/windows/libpq.a", "native/windows/libssl.a", "native/windows/libcrypto.a"]
+system = ["ws2_32", "secur32", "crypt32", "advapi32", "user32", "bcrypt", "shell32"]
+
+[link.unix]
+static = ["native/linux/libpq.a", "native/linux/libssl.a", "native/linux/libcrypto.a"]
+system = ["pthread", "dl", "m"]
 
 [dependencies]

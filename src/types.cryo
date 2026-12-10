@@ -1,0 +1,148 @@
+///! PostgreSQL's data types, named by their OIDs: the numbers the server
+///! identifies every type by. A result column says its type
+///! (`Rows.column_type`), and so does a prepared statement's parameter
+///! (`Statement.parameter_type`).
+
+namespace Postgres::types;
+
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::core::hash::{ Hash };
+import std::fmt::error::{ FormatError };
+
+/// A data type, by its OID. The constants name the built-in types; a type
+/// a database defined itself (an enum, a domain, a composite) has an OID
+/// of its own, read from `pg_type`.
+public type struct Type with [Eq, Clone, Hash] {
+    private oid: u32;
+
+    /// `boolean`.
+    const BOOL: Type = Type { oid: 16 };
+    /// `bytea`: bytes.
+    const BYTEA: Type = Type { oid: 17 };
+    /// `"char"`: a single byte, used in the system catalogs.
+    const CHAR: Type = Type { oid: 18 };
+    /// `name`: an identifier, used in the system catalogs.
+    const NAME: Type = Type { oid: 19 };
+    /// `bigint`: a signed 64-bit integer.
+    const INT8: Type = Type { oid: 20 };
+    /// `smallint`: a signed 16-bit integer.
+    const INT2: Type = Type { oid: 21 };
+    /// `integer`: a signed 32-bit integer.
+    const INT4: Type = Type { oid: 23 };
+    /// `text`.
+    const TEXT: Type = Type { oid: 25 };
+    /// `oid`: an unsigned 32-bit object identifier.
+    const OID: Type = Type { oid: 26 };
+    /// `json`.
+    const JSON: Type = Type { oid: 114 };
+    /// `xml`.
+    const XML: Type = Type { oid: 142 };
+    /// `real`: a 32-bit floating-point number.
+    const FLOAT4: Type = Type { oid: 700 };
+    /// `double precision`: a 64-bit floating-point number.
+    const FLOAT8: Type = Type { oid: 701 };
+    /// A text value whose type the server has yet to decide, as a quoted
+    /// literal is.
+    const UNKNOWN: Type = Type { oid: 705 };
+    /// `money`.
+    const MONEY: Type = Type { oid: 790 };
+    /// `inet`: an IP host address, with its subnet.
+    const INET: Type = Type { oid: 869 };
+    /// `character(n)`: blank-padded text.
+    const BPCHAR: Type = Type { oid: 1042 };
+    /// `character varying(n)`.
+    const VARCHAR: Type = Type { oid: 1043 };
+    /// `date`.
+    const DATE: Type = Type { oid: 1082 };
+    /// `time without time zone`.
+    const TIME: Type = Type { oid: 1083 };
+    /// `timestamp without time zone`.
+    const TIMESTAMP: Type = Type { oid: 1114 };
+    /// `timestamp with time zone`.
+    const TIMESTAMPTZ: Type = Type { oid: 1184 };
+    /// `interval`.
+    const INTERVAL: Type = Type { oid: 1186 };
+    /// `time with time zone`.
+    const TIMETZ: Type = Type { oid: 1266 };
+    /// `numeric`: an exact decimal number.
+    const NUMERIC: Type = Type { oid: 1700 };
+    /// `void`: what a function that returns nothing returns.
+    const VOID: Type = Type { oid: 2278 };
+    /// `uuid`.
+    const UUID: Type = Type { oid: 2950 };
+    /// `jsonb`: JSON, stored parsed.
+    const JSONB: Type = Type { oid: 3802 };
+
+    /// The type with OID `oid`.
+    public static from_oid(oid: u32) -> Type {
+        return Type { oid: oid };
+    }
+
+    /// This type's OID.
+    public oid(&this) -> u32 {
+        return this.oid;
+    }
+
+    /// The SQL name of a built-in type this library names (`"int8"`,
+    /// `"text"`), or `None` for any other.
+    public name(&this) -> Option<string> {
+        return match (this.oid) {
+            16 => { Option::Some("bool") }
+            17 => { Option::Some("bytea") }
+            18 => { Option::Some("char") }
+            19 => { Option::Some("name") }
+            20 => { Option::Some("int8") }
+            21 => { Option::Some("int2") }
+            23 => { Option::Some("int4") }
+            25 => { Option::Some("text") }
+            26 => { Option::Some("oid") }
+            114 => { Option::Some("json") }
+            142 => { Option::Some("xml") }
+            700 => { Option::Some("float4") }
+            701 => { Option::Some("float8") }
+            705 => { Option::Some("unknown") }
+            790 => { Option::Some("money") }
+            869 => { Option::Some("inet") }
+            1042 => { Option::Some("bpchar") }
+            1043 => { Option::Some("varchar") }
+            1082 => { Option::Some("date") }
+            1083 => { Option::Some("time") }
+            1114 => { Option::Some("timestamp") }
+            1184 => { Option::Some("timestamptz") }
+            1186 => { Option::Some("interval") }
+            1266 => { Option::Some("timetz") }
+            1700 => { Option::Some("numeric") }
+            2278 => { Option::Some("void") }
+            2950 => { Option::Some("uuid") }
+            3802 => { Option::Some("jsonb") }
+            _ => { Option::None }
+        };
+    }
+
+    /// Whether this is `int2`, `int4`, `int8` or `oid`.
+    public is_integer(&this) -> boolean {
+        return this.oid == 20 || this.oid == 21 || this.oid == 23 || this.oid == 26;
+    }
+
+    /// Whether this is `float4` or `float8`.
+    public is_float(&this) -> boolean {
+        return this.oid == 700 || this.oid == 701;
+    }
+}
+
+implement trait Display for struct Type {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this.name()) {
+            Option::Some(name) => { f.write_str(name) }
+            Option::None => { f.write(f"type {this.oid}") }
+        };
+    }
+}
+
+implement trait Debug for struct Type {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write(f"Type({this})");
+    }
+}
+
+implement trait Copy for struct Type { }

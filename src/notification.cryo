@@ -1,0 +1,45 @@
+///! Notifications: messages sessions send each other through the server
+///! with `NOTIFY`, received by the sessions that `LISTEN` on the channel.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, Notification, PostgresError };
+///!
+///! function wait_for_job(db: &Connection) -> Result<Option<Notification>, PostgresError> {
+///!     db.listen("jobs")?;
+///!     return db.wait_for_notification(5000);
+///! }
+///! ```
+
+namespace Postgres::notification;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fmt::display::{ Debug };
+
+/// A notification received: the channel it was sent on, its payload, and
+/// the process ID of the server process of the session that sent it.
+public type struct Notification with [Eq, Clone, Debug] {
+    private process_id: i32;
+    private channel: String;
+    private payload: String;
+
+    internal static new(process_id: i32, channel: String, payload: String) -> Notification {
+        return Notification { process_id: process_id, channel: channel, payload: payload };
+    }
+
+    /// The process ID of the server process of the session that sent it;
+    /// the same as `Connection.backend_pid` when that session was this one.
+    public process_id(&this) -> i32 {
+        return this.process_id;
+    }
+
+    /// The channel it was sent on.
+    public channel(&this) -> Str {
+        return this.channel.as_str();
+    }
+
+    /// Its payload; empty when none was given.
+    public payload(&this) -> Str {
+        return this.payload.as_str();
+    }
+}

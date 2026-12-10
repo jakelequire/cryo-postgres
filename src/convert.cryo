@@ -1,0 +1,678 @@
+///! Converting between Cryo values and PostgreSQL's. `ToSql` sends a value
+///! as a statement's parameter, and `FromSql` reads one from a column. The
+///! library implements both for the integers, `f32` and `f64`, `boolean`,
+///! `String`, `Array<u8>` (as `bytea`), `Value` and `Option<T>` (`None` as
+///! NULL), and `ToSql` for `Str` and `string` too.
+///!
+///! Text is sent with its type left to the server, as a quoted literal is,
+///! so a `Str` is accepted wherever the server can read text: a `date`, a
+///! `uuid`, a `jsonb`, a `numeric`. Reading works the other way round:
+///! every column but `bytea` reads as its text, as a `String`.
+///!
+///! A type of a program's own implements both to be sent and read directly:
+///!
+///! ```cryo
+///! import Postgres::{ FromSql, FromSqlError, ParameterSlot, PostgresError, ToSql, ValueRef };
+///!
+///! type struct Celsius { degrees: f64; }
+///!
+///! implement trait ToSql for struct Celsius {
+///!     bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> {
+///!         return slot.bind_f64(this.degrees);
+///!     }
+///! }
+///!
+///! implement trait FromSql for struct Celsius {
+///!     static from_sql(value: ValueRef) -> Result<Celsius, FromSqlError> {
+///!         return Result::Ok(Celsius { degrees: f64::from_sql(value)? });
+///!     }
+///! }
+///! ```
+
+namespace Postgres::convert;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::core::mem;
+
+import Postgres::error::{ FromSqlError, PostgresError };
+import Postgres::types::{ Type };
+import Postgres::value::{ Value, ValueRef };
+
+// The wire formats of a parameter's bytes.
+const TEXT_FORMAT: i32 = 0;
+const BINARY_FORMAT: i32 = 1;
+
+/// One parameter of a statement, given to `ToSql.bind_to` to put a value
+/// in. When the statement was prepared, the server has already decided the
+/// parameter's type (`expected_type`), and each `bind_` method sends its
+/// value as that type, refusing one it cannot be: an `i64` for a
+/// `smallint` parameter is sent as a `smallint` when it fits. When it was
+/// not, each method sends its value's own type and the server converts it
+/// as it would a typed literal.
+public type struct ParameterSlot {
+    private position: i32;
+    private expected: Option<Type>;
+    private sent_type: u32;
+    private format: i32;
+    private bytes: Array<u8>;
+    private is_null: boolean;
+
+    internal static new(position: i32, expected: Option<Type>) -> ParameterSlot {
+        return ParameterSlot {
+            position: position, expected: expected, sent_type: 0, format: TEXT_FORMAT,
+            bytes: Array::new(), is_null: true,
+        };
+    }
+
+    /// The parameter's position, from 1.
+    public position(&this) -> i32 {
+        return this.position;
+    }
+
+    /// The type the server decided for the parameter, or `None` when the
+    /// statement was not prepared and the value's own type is sent.
+    public expected_type(&this) -> Option<Type> {
+        return this.expected;
+    }
+
+    /// Send NULL.
+    public bind_null(mut &this) -> Result<(), PostgresError> {
+        this.sent_type = 0;
+        this.format = TEXT_FORMAT;
+        this.bytes.clear();
+        this.is_null = true;
+        return Result::Ok(());
+    }
+
+    /// Send `text` for the server to read as the parameter's type, as it
+    /// would a quoted literal. Text holding a NUL byte is refused.
+    public bind_text(mut &this, text: Str) -> Result<(), PostgresError> {
+        return this.bind_text_as(Type::from_oid(0), text);
+    }
+
+    /// Send `text` as a value of `value_type`, which the server reads it as
+    /// when it has not decided the parameter's type itself. OID 0 leaves
+    /// the type to the server.
+    public bind_text_as(mut &this, value_type: Type, text: Str) -> Result<(), PostgresError> {
+        if (text.find_byte(0 as u8).is_some()) {
+            return Result::Err(PostgresError::ContainsNul(String::from_str(text)));
+        }
+        this.store(value_type.oid(), TEXT_FORMAT, text.as_bytes());
+        // Text goes to libpq as a C string.
+        this.bytes.push(0 as u8);
+        return Result::Ok(());
+    }
+
+    /// Send `bytes` as the binary form of `value_type`, the form the
+    /// server's `<type>_send` function writes. A parameter the server has
+    /// decided is another type is refused.
+    public bind_binary(mut &this, value_type: Type, bytes: &Slice<u8>) -> Result<(), PostgresError> {
+        match (this.expected) {
+            Option::Some(expected) => {
+                if (expected != value_type) {
+                    return Result::Err(PostgresError::ParameterType(this.position, expected));
+                }
+            }
+            Option::None => { }
+        }
+        this.store(value_type.oid(), BINARY_FORMAT, bytes);
+        return Result::Ok(());
+    }
+
+    /// Send a `boolean`.
+    public bind_bool(mut &this, value: boolean) -> Result<(), PostgresError> {
+        const expected: Type = this.expected.unwrap_or(Type::BOOL);
+        if (expected == Type::BOOL) {
+            mut byte: Array<u8> = Array::new();
+            byte.push(if (value) { 1 as u8 } else { 0 as u8 });
+            return this.bind_binary(Type::BOOL, byte.as_slice());
+        }
+        if (expected == Type::BYTEA || expected.is_integer() || expected.is_float()) {
+            return Result::Err(PostgresError::ParameterType(this.position, expected));
+        }
+        return this.bind_text(if (value) { "true" } else { "false" });
+    }
+
+    /// Send a `smallint`, or the parameter's own numeric type.
+    public bind_i16(mut &this, value: i16) -> Result<(), PostgresError> {
+        return this.bind_integer(value as i64, Type::INT2);
+    }
+
+    /// Send an `integer`, or the parameter's own numeric type.
+    public bind_i32(mut &this, value: i32) -> Result<(), PostgresError> {
+        return this.bind_integer(value as i64, Type::INT4);
+    }
+
+    /// Send a `bigint`, or the parameter's own numeric type.
+    public bind_i64(mut &this, value: i64) -> Result<(), PostgresError> {
+        return this.bind_integer(value, Type::INT8);
+    }
+
+    /// Send a `real`, or the parameter's own floating-point or `numeric`
+    /// type.
+    public bind_f32(mut &this, value: f32) -> Result<(), PostgresError> {
+        return this.bind_float(value as f64, Type::FLOAT4);
+    }
+
+    /// Send a `double precision`, or the parameter's own floating-point or
+    /// `numeric` type.
+    public bind_f64(mut &this, value: f64) -> Result<(), PostgresError> {
+        return this.bind_float(value, Type::FLOAT8);
+    }
+
+    /// Send bytes as a `bytea`.
+    public bind_bytes(mut &this, bytes: &Slice<u8>) -> Result<(), PostgresError> {
+        return this.bind_binary(Type::BYTEA, bytes);
+    }
+
+    // An integer, sent as `natural` unless the server decided the
+    // parameter's type: then as that integer or float type, range
+    // checked, or as text for any type that reads numbers from text
+    // (`numeric`, `text`, `money`).
+    private bind_integer(mut &this, value: i64, natural: Type) -> Result<(), PostgresError> {
+        const target: Type = this.expected.unwrap_or(natural);
+        if (target == Type::INT2) {
+            if (value < i16::MIN as i64 || value > i16::MAX as i64) {
+                return Result::Err(PostgresError::ParameterOutOfRange(this.position, target));
+            }
+            return this.bind_big_endian(target, value as u64, 2);
+        }
+        if (target == Type::INT4) {
+            if (value < i32::MIN as i64 || value > i32::MAX as i64) {
+                return Result::Err(PostgresError::ParameterOutOfRange(this.position, target));
+            }
+            return this.bind_big_endian(target, value as u64, 4);
+        }
+        if (target == Type::OID) {
+            if (value < 0 || value > u32::MAX as i64) {
+                return Result::Err(PostgresError::ParameterOutOfRange(this.position, target));
+            }
+            return this.bind_big_endian(target, value as u64, 4);
+        }
+        if (target == Type::INT8) {
+            return this.bind_big_endian(target, value as u64, 8);
+        }
+        if (target.is_float()) {
+            return this.bind_float(value as f64, target);
+        }
+        if (target == Type::BOOL || target == Type::BYTEA) {
+            return Result::Err(PostgresError::ParameterType(this.position, target));
+        }
+        const text: String = f"{value}";
+        return this.bind_text(text.as_str());
+    }
+
+    // A floating-point number, sent as `natural` unless the server decided
+    // the parameter's type: then as that float type, or as text for a type
+    // that reads numbers from text. An integer parameter is refused, since
+    // the value could lose its fraction.
+    private bind_float(mut &this, value: f64, natural: Type) -> Result<(), PostgresError> {
+        const target: Type = this.expected.unwrap_or(natural);
+        if (target == Type::FLOAT8) {
+            return this.bind_big_endian(target, mem::transmute::<f64, u64>(value), 8);
+        }
+        if (target == Type::FLOAT4) {
+            if (value.is_finite() && (value > f32::MAX as f64 || value < f32::MIN as f64)) {
+                return Result::Err(PostgresError::ParameterOutOfRange(this.position, target));
+            }
+            return this.bind_big_endian(target, mem::transmute::<f32, u32>(value as f32) as u64, 4);
+        }
+        if (target.is_integer() || target == Type::BOOL || target == Type::BYTEA) {
+            return Result::Err(PostgresError::ParameterType(this.position, target));
+        }
+        // The server spells the special values as words.
+        if (value.is_nan()) {
+            return this.bind_text("NaN");
+        }
+        if (value == f64::INFINITY) {
+            return this.bind_text("Infinity");
+        }
+        if (value == f64::NEGATIVE_INFINITY) {
+            return this.bind_text("-Infinity");
+        }
+        const text: String = f"{value}";
+        return this.bind_text(text.as_str());
+    }
+
+    // The low `width` bytes of `bits`, most significant first: the binary
+    // form of the integer and float types.
+    private bind_big_endian(mut &this, value_type: Type, bits: u64, width: i64) -> Result<(), PostgresError> {
+        mut bytes: Array<u8> = Array::with_capacity(width);
+        mut shift: i64 = (width - 1) * 8;
+        while (shift >= 0) {
+            bytes.push(((bits >> (shift as u64)) & 255) as u8);
+            shift = shift - 8;
+        }
+        this.store(value_type.oid(), BINARY_FORMAT, bytes.as_slice());
+        return Result::Ok(());
+    }
+
+    private store(mut &this, oid: u32, format: i32, bytes: &Slice<u8>) -> void {
+        // A parameter the server decided keeps its own type; libpq is not
+        // sent one for a prepared statement.
+        this.sent_type = oid;
+        this.format = format;
+        this.bytes.clear();
+        this.bytes.append(bytes);
+        this.is_null = false;
+    }
+
+    internal sent_type(&this) -> u32 {
+        return this.sent_type;
+    }
+
+    internal format(&this) -> i32 {
+        return this.format;
+    }
+
+    internal is_null(&this) -> boolean {
+        return this.is_null;
+    }
+
+    internal length(&this) -> i32 {
+        return this.bytes.length() as i32;
+    }
+
+    // The bytes for libpq: never a null pointer for a value that is not
+    // NULL, since libpq reads a null pointer as NULL.
+    internal bytes_pointer(&this) -> i8* {
+        if (this.is_null) {
+            return null;
+        }
+        if (this.bytes.is_empty()) {
+            return "" as i8*;
+        }
+        return this.bytes.as_pointer() as i8*;
+    }
+}
+
+/// The parameters of one execution, bound and laid out as libpq takes them.
+internal type struct ParameterList {
+    private slots: Array<ParameterSlot>;
+    private types: Array<u32>;
+    private values: Array<i8*>;
+    private lengths: Array<i32>;
+    private formats: Array<i32>;
+
+    // Bind `parameters` in order, the first to $1; `expected` holds the
+    // server's types for a prepared statement and is empty otherwise.
+    internal static bind(parameters: [virtual &ToSql], expected: &Array<Type>) -> Result<ParameterList, PostgresError> {
+        mut list: ParameterList = ParameterList {
+            slots: Array::with_capacity(parameters.length()), types: Array::new(), values: Array::new(),
+            lengths: Array::new(), formats: Array::new(),
+        };
+        mut position: i32 = 1;
+        for (parameter in parameters) {
+            mut slot: ParameterSlot = ParameterSlot::new(position, expected.get((position - 1) as i64));
+            parameter.bind_to(&slot)?;
+            list.slots.push(slot);
+            position = position + 1;
+        }
+        // The pointers are taken once every slot is in place: each points
+        // into its slot's own buffer, which no later push moves.
+        for (slot in list.slots.iterate_references()) {
+            list.types.push(slot.sent_type());
+            list.values.push(slot.bytes_pointer());
+            list.lengths.push(slot.length());
+            list.formats.push(slot.format());
+        }
+        return Result::Ok(list);
+    }
+
+    internal count(&this) -> i32 {
+        return this.slots.length() as i32;
+    }
+
+    internal types(&this) -> u32* {
+        return this.types.as_pointer();
+    }
+
+    internal values(&this) -> i8** {
+        return this.values.as_pointer();
+    }
+
+    internal lengths(&this) -> i32* {
+        return this.lengths.as_pointer();
+    }
+
+    internal formats(&this) -> i32* {
+        return this.formats.as_pointer();
+    }
+}
+
+/// A value that can be sent as a statement's parameter.
+public type trait ToSql {
+    /// Put this value in `slot`.
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError>;
+}
+
+/// A value that can be read from a column.
+public type trait FromSql {
+    /// Read a value of this type from `value`, or say why it cannot be.
+    static from_sql(value: ValueRef) -> Result<This, FromSqlError>;
+}
+
+// ---- ToSql -------------------------------------------------------------
+
+implement trait ToSql for boolean {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_bool(*this); }
+}
+
+implement trait ToSql for i8 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i16(*this as i16); }
+}
+
+implement trait ToSql for i16 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i16(*this); }
+}
+
+implement trait ToSql for i32 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i32(*this); }
+}
+
+implement trait ToSql for i64 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i64(*this); }
+}
+
+implement trait ToSql for u8 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i16(*this as i16); }
+}
+
+implement trait ToSql for u16 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i32(*this as i32); }
+}
+
+implement trait ToSql for u32 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_i64(*this as i64); }
+}
+
+implement trait ToSql for u64 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> {
+        if (*this > i64::MAX as u64) {
+            return Result::Err(PostgresError::ParameterOutOfRange(slot.position(), Type::INT8));
+        }
+        return slot.bind_i64(*this as i64);
+    }
+}
+
+implement trait ToSql for f32 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_f32(*this); }
+}
+
+implement trait ToSql for f64 {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_f64(*this); }
+}
+
+implement trait ToSql for Str {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_text(*this); }
+}
+
+implement trait ToSql for string {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_text(Str::new(*this)); }
+}
+
+implement trait ToSql for struct String<GlobalAllocator> {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_text(this.as_str()); }
+}
+
+implement trait ToSql for struct Array<u8, GlobalAllocator> {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> { return slot.bind_bytes(this.as_slice()); }
+}
+
+implement trait ToSql for enum Value {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> {
+        return match (this) {
+            Value::Null => { slot.bind_null() }
+            Value::Boolean(value) => { slot.bind_bool(value) }
+            Value::Integer(value) => { slot.bind_i64(value) }
+            Value::Real(value) => { slot.bind_f64(value) }
+            Value::Text(text) => { slot.bind_text(text.as_str()) }
+            Value::Bytes(bytes) => { slot.bind_bytes(bytes.as_slice()) }
+        };
+    }
+}
+
+implement<T> trait ToSql for enum Option<T>
+where T: ToSql
+{
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> {
+        return match (this) {
+            Option::Some(value) => { value.bind_to(slot) }
+            Option::None => { slot.bind_null() }
+        };
+    }
+}
+
+// ---- FromSql -----------------------------------------------------------
+
+/// The text of a value that is not NULL.
+function text_of(value: ValueRef) -> Result<Str, FromSqlError> {
+    return match (value.text()) {
+        Option::Some(text) => { Result::Ok(text) }
+        Option::None => { Result::Err(FromSqlError::UnexpectedNull) }
+    };
+}
+
+/// The integer in `value`, refused when it is outside `minimum..=maximum`.
+/// An integer column is read, and a `numeric` one holding a whole number
+/// (as `sum` of a `bigint` column returns).
+function integer_in(value: ValueRef, minimum: i64, maximum: i64) -> Result<i64, FromSqlError> {
+    const text: Str = text_of(value)?;
+    const value_type: Type = value.value_type();
+    if (!value_type.is_integer() && value_type != Type::NUMERIC) {
+        return Result::Err(FromSqlError::InvalidType(value_type));
+    }
+    const integer: i64 = match (text.parse::<i64>()) {
+        Result::Ok(integer) => { integer }
+        Result::Err(_) => {
+            // A numeric too large for an i64 is out of range; one with a
+            // fraction, or NaN, cannot be read as an integer at all.
+            if (value_type == Type::NUMERIC && text.find_byte('.' as u8).is_none() && text != Str::new("NaN")
+                    && !text.contains("Infinity")) {
+                return Result::Err(FromSqlError::OutOfRange(String::from_str(text)));
+            }
+            return Result::Err(FromSqlError::InvalidValue(String::from_str(text)));
+        }
+    };
+    if (integer < minimum || integer > maximum) {
+        return Result::Err(FromSqlError::OutOfRange(String::from_str(text)));
+    }
+    return Result::Ok(integer);
+}
+
+/// A floating-point number from its text, with the server's words for the
+/// special values.
+function float_of(text: Str) -> Result<f64, FromSqlError> {
+    if (text == Str::new("NaN")) { return Result::Ok(f64::NAN); }
+    if (text == Str::new("Infinity")) { return Result::Ok(f64::INFINITY); }
+    if (text == Str::new("-Infinity")) { return Result::Ok(f64::NEGATIVE_INFINITY); }
+    return match (text.parse::<f64>()) {
+        Result::Ok(number) => { Result::Ok(number) }
+        Result::Err(_) => { Result::Err(FromSqlError::InvalidValue(String::from_str(text))) }
+    };
+}
+
+implement trait FromSql for boolean {
+    static from_sql(value: ValueRef) -> Result<boolean, FromSqlError> {
+        const text: Str = text_of(value)?;
+        if (value.value_type() != Type::BOOL) {
+            return Result::Err(FromSqlError::InvalidType(value.value_type()));
+        }
+        if (text == Str::new("t")) { return Result::Ok(true); }
+        if (text == Str::new("f")) { return Result::Ok(false); }
+        return Result::Err(FromSqlError::InvalidValue(String::from_str(text)));
+    }
+}
+
+implement trait FromSql for i8 {
+    static from_sql(value: ValueRef) -> Result<i8, FromSqlError> {
+        return Result::Ok(integer_in(value, i8::MIN as i64, i8::MAX as i64)? as i8);
+    }
+}
+
+implement trait FromSql for i16 {
+    static from_sql(value: ValueRef) -> Result<i16, FromSqlError> {
+        return Result::Ok(integer_in(value, i16::MIN as i64, i16::MAX as i64)? as i16);
+    }
+}
+
+implement trait FromSql for i32 {
+    static from_sql(value: ValueRef) -> Result<i32, FromSqlError> {
+        return Result::Ok(integer_in(value, i32::MIN as i64, i32::MAX as i64)? as i32);
+    }
+}
+
+implement trait FromSql for i64 {
+    static from_sql(value: ValueRef) -> Result<i64, FromSqlError> {
+        return integer_in(value, i64::MIN, i64::MAX);
+    }
+}
+
+implement trait FromSql for u8 {
+    static from_sql(value: ValueRef) -> Result<u8, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, u8::MAX as i64)? as u8);
+    }
+}
+
+implement trait FromSql for u16 {
+    static from_sql(value: ValueRef) -> Result<u16, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, u16::MAX as i64)? as u16);
+    }
+}
+
+implement trait FromSql for u32 {
+    static from_sql(value: ValueRef) -> Result<u32, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, u32::MAX as i64)? as u32);
+    }
+}
+
+implement trait FromSql for u64 {
+    static from_sql(value: ValueRef) -> Result<u64, FromSqlError> {
+        return Result::Ok(integer_in(value, 0, i64::MAX)? as u64);
+    }
+}
+
+implement trait FromSql for f64 {
+    static from_sql(value: ValueRef) -> Result<f64, FromSqlError> {
+        const text: Str = text_of(value)?;
+        const value_type: Type = value.value_type();
+        if (!value_type.is_float() && !value_type.is_integer() && value_type != Type::NUMERIC) {
+            return Result::Err(FromSqlError::InvalidType(value_type));
+        }
+        return float_of(text);
+    }
+}
+
+implement trait FromSql for f32 {
+    static from_sql(value: ValueRef) -> Result<f32, FromSqlError> {
+        const number: f64 = f64::from_sql(value)?;
+        if (number.is_finite() && (number > f32::MAX as f64 || number < f32::MIN as f64)) {
+            return Result::Err(FromSqlError::OutOfRange(String::from_str(text_of(value)?)));
+        }
+        return Result::Ok(number as f32);
+    }
+}
+
+implement trait FromSql for struct String<GlobalAllocator> {
+    static from_sql(value: ValueRef) -> Result<String, FromSqlError> {
+        const text: Str = text_of(value)?;
+        if (value.value_type() == Type::BYTEA) {
+            return Result::Err(FromSqlError::InvalidType(Type::BYTEA));
+        }
+        return Result::Ok(String::from_str(text));
+    }
+}
+
+implement trait FromSql for struct Array<u8, GlobalAllocator> {
+    static from_sql(value: ValueRef) -> Result<Array<u8>, FromSqlError> {
+        const text: Str = text_of(value)?;
+        if (value.value_type() != Type::BYTEA) {
+            return Result::Err(FromSqlError::InvalidType(value.value_type()));
+        }
+        return decode_bytea(text);
+    }
+}
+
+implement trait FromSql for enum Value {
+    static from_sql(value: ValueRef) -> Result<Value, FromSqlError> {
+        if (value.is_null()) {
+            return Result::Ok(Value::Null);
+        }
+        const value_type: Type = value.value_type();
+        if (value_type == Type::BOOL) { return Result::Ok(Value::Boolean(boolean::from_sql(value)?)); }
+        if (value_type.is_integer()) { return Result::Ok(Value::Integer(i64::from_sql(value)?)); }
+        if (value_type.is_float()) { return Result::Ok(Value::Real(f64::from_sql(value)?)); }
+        if (value_type == Type::BYTEA) { return Result::Ok(Value::Bytes(Array::<u8>::from_sql(value)?)); }
+        return Result::Ok(Value::Text(String::from_str(text_of(value)?)));
+    }
+}
+
+implement<T> trait FromSql for enum Option<T>
+where T: FromSql
+{
+    static from_sql(value: ValueRef) -> Result<Option<T>, FromSqlError> {
+        if (value.is_null()) {
+            return Result::Ok(Option::None);
+        }
+        return Result::Ok(Option::Some(T::from_sql(value)?));
+    }
+}
+
+/// The bytes a `bytea` column's text holds, in either output form the
+/// server writes: hex (`\x0a0b`, the default) or escape (`\012\\a`).
+function decode_bytea(text: Str) -> Result<Array<u8>, FromSqlError> {
+    const bytes: &Slice<u8> = text.as_bytes();
+    const invalid: FromSqlError = FromSqlError::InvalidValue(String::from_str(text));
+    if (bytes.length() >= 2 && bytes[0] == '\\' as u8 && bytes[1] == 'x' as u8) {
+        if (bytes.length() % 2 != 0) {
+            return Result::Err(invalid);
+        }
+        mut decoded: Array<u8> = Array::with_capacity((bytes.length() - 2) / 2);
+        mut index: i64 = 2;
+        while (index < bytes.length()) {
+            const high: Option<u8> = hex_digit(bytes[index]);
+            const low: Option<u8> = hex_digit(bytes[index + 1]);
+            if (high.is_none() || low.is_none()) {
+                return Result::Err(invalid);
+            }
+            decoded.push((high.unwrap() << 4) | low.unwrap());
+            index = index + 2;
+        }
+        return Result::Ok(decoded);
+    }
+    mut decoded: Array<u8> = Array::with_capacity(bytes.length());
+    mut index: i64 = 0;
+    while (index < bytes.length()) {
+        const byte: u8 = bytes[index];
+        if (byte != '\\' as u8) {
+            decoded.push(byte);
+            index = index + 1;
+        } else if (index + 1 < bytes.length() && bytes[index + 1] == '\\' as u8) {
+            decoded.push('\\' as u8);
+            index = index + 2;
+        } else if (index + 3 < bytes.length() && is_octal(bytes[index + 1]) && is_octal(bytes[index + 2])
+                && is_octal(bytes[index + 3])) {
+            decoded.push(((bytes[index + 1] - '0' as u8) << 6) | ((bytes[index + 2] - '0' as u8) << 3)
+                         | (bytes[index + 3] - '0' as u8));
+            index = index + 4;
+        } else {
+            return Result::Err(invalid);
+        }
+    }
+    return Result::Ok(decoded);
+}
+
+function hex_digit(byte: u8) -> Option<u8> {
+    if (byte >= '0' as u8 && byte <= '9' as u8) { return Option::Some(byte - '0' as u8); }
+    if (byte >= 'a' as u8 && byte <= 'f' as u8) { return Option::Some(byte - 'a' as u8 + 10); }
+    if (byte >= 'A' as u8 && byte <= 'F' as u8) { return Option::Some(byte - 'A' as u8 + 10); }
+    return Option::None;
+}
+
+function is_octal(byte: u8) -> boolean {
+    return byte >= '0' as u8 && byte <= '7' as u8;
+}

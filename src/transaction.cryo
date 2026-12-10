@@ -1,0 +1,240 @@
+///! Transactions and savepoints. Each one rolls back when it is dropped
+///! unless it was committed, so an early `return` or a `?` leaves the
+///! database as it was. Both read as the connection they run on, so
+///! statements are run through them directly. A call that takes a parameter
+///! list is written on `(*transaction)`, as below.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, PostgresError, Transaction };
+///!
+///! function transfer(db: mut &Connection, from: i64, to: i64, amount: i64) -> Result<(), PostgresError> {
+///!     const transaction: Transaction = db.transaction()?;
+///!     (*transaction).execute("update accounts set balance = balance - $1 where id = $2", [&amount, &from])?;
+///!     (*transaction).execute("update accounts set balance = balance + $1 where id = $2", [&amount, &to])?;
+///!     return transaction.commit();
+///! }
+///! ```
+
+namespace Postgres::transaction;
+
+import std::collections::string::{ String };
+import std::core::hash::{ Hash };
+import std::fmt::display::{ Debug };
+import std::core::ops::{ Deref };
+
+import Postgres::connection::{ Connection, TransactionStatus };
+import Postgres::error::{ PostgresError };
+
+/// How much a transaction sees of others running beside it.
+public type enum IsolationLevel with [Eq, Clone, Hash, Debug] {
+    /// Each statement sees what was committed before it began. PostgreSQL
+    /// treats `READ UNCOMMITTED` as this.
+    ReadCommitted;
+    /// Every statement sees what was committed before the transaction's
+    /// first statement began.
+    RepeatableRead;
+    /// The transaction runs as if no other ran beside it; one that cannot
+    /// fails with a serialization failure, to be run again.
+    Serializable;
+}
+
+/// How a transaction is begun: its isolation level, and whether it may
+/// write. `TransactionOptions::new()` is the server's defaults.
+public type struct TransactionOptions with [Eq, Clone] {
+    private isolation_level: Option<IsolationLevel>;
+    private read_only: boolean;
+    private deferrable: boolean;
+
+    /// The server's defaults: its default isolation level, read and write.
+    public static new() -> TransactionOptions {
+        return TransactionOptions { isolation_level: Option::None, read_only: false, deferrable: false };
+    }
+
+    /// Run at `level`.
+    public isolation_level(mut this, level: IsolationLevel) -> TransactionOptions {
+        this.isolation_level = Option::Some(level);
+        return this;
+    }
+
+    /// Refuse every write, when `read_only` is true.
+    public read_only(mut this, read_only: boolean) -> TransactionOptions {
+        this.read_only = read_only;
+        return this;
+    }
+
+    /// For a read-only serializable transaction: wait at the start until it
+    /// can run without the risk of a serialization failure.
+    public deferrable(mut this, deferrable: boolean) -> TransactionOptions {
+        this.deferrable = deferrable;
+        return this;
+    }
+
+    // The statement that begins such a transaction.
+    internal begin_sql(&this) -> String {
+        mut sql: String = String::from("BEGIN");
+        match (this.isolation_level) {
+            Option::Some(level) => {
+                sql.append(match (level) {
+                    IsolationLevel::ReadCommitted => { " ISOLATION LEVEL READ COMMITTED" }
+                    IsolationLevel::RepeatableRead => { " ISOLATION LEVEL REPEATABLE READ" }
+                    IsolationLevel::Serializable => { " ISOLATION LEVEL SERIALIZABLE" }
+                });
+            }
+            Option::None => { }
+        }
+        if (this.read_only) {
+            sql.append(" READ ONLY");
+        }
+        if (this.deferrable) {
+            sql.append(" DEFERRABLE");
+        }
+        return sql;
+    }
+}
+
+/// A transaction on a connection, from `Connection.transaction`. It rolls
+/// back when dropped unless `commit` was called; it reads as its
+/// connection, so `(*transaction).execute(...)` runs inside it.
+public type struct Transaction {
+    private connection: mut &Connection;
+    private finished: boolean;
+
+    internal static begin(connection: mut &Connection, options: TransactionOptions) -> Result<Transaction, PostgresError> {
+        connection.execute_batch(options.begin_sql().as_str())?;
+        return Result::Ok(Transaction { connection: connection, finished: false });
+    }
+
+    /// Make the transaction's changes permanent. A transaction in which a
+    /// statement failed cannot be: it is rolled back, and `RolledBack` is
+    /// returned.
+    public commit(mut this) -> Result<(), PostgresError> {
+        this.finished = true;
+        return commit_on(this.connection);
+    }
+
+    /// Undo the transaction's changes, reporting an error; dropping the
+    /// transaction undoes them too.
+    public rollback(mut this) -> Result<(), PostgresError> {
+        this.finished = true;
+        return this.connection.execute_batch("ROLLBACK");
+    }
+
+    /// Open a savepoint inside this transaction.
+    public savepoint(mut &this) -> Result<Savepoint, PostgresError> {
+        return Savepoint::begin(this.connection);
+    }
+}
+
+implement trait Deref for struct Transaction {
+    type Target = Connection;
+
+    deref(&this) -> &Connection {
+        return &*this.connection;
+    }
+}
+
+implement trait Drop for struct Transaction {
+    drop(mut &this) -> void {
+        // A lost connection has no transaction left to roll back.
+        if (!this.finished && this.connection.transaction_status() != TransactionStatus::Idle
+                && this.connection.is_open()) {
+            const _: Result<(), PostgresError> = this.connection.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// A savepoint: a transaction that nests, from `Connection.savepoint`,
+/// `Transaction.savepoint` or `Savepoint.savepoint`. It rolls back when
+/// dropped unless `commit` was called. Opened outside a transaction, it
+/// begins one, which its commit commits.
+public type struct Savepoint {
+    private connection: mut &Connection;
+    private finished: boolean;
+    // Whether it began the transaction it is in, and so ends it.
+    private outermost: boolean;
+
+    internal static begin(connection: mut &Connection) -> Result<Savepoint, PostgresError> {
+        const outermost: boolean = connection.transaction_status() == TransactionStatus::Idle;
+        if (outermost) {
+            connection.execute_batch("BEGIN")?;
+        }
+        // Every savepoint has the same name: a newer one hides the older
+        // ones, and savepoints nest as borrows do, so RELEASE and ROLLBACK
+        // TO always name the innermost.
+        match (connection.execute_batch("SAVEPOINT cryo_postgres_savepoint")) {
+            Result::Ok(_) => { }
+            Result::Err(error) => {
+                if (outermost) {
+                    const _: Result<(), PostgresError> = connection.execute_batch("ROLLBACK");
+                }
+                return Result::Err(error);
+            }
+        }
+        return Result::Ok(Savepoint { connection: connection, finished: false, outermost: outermost });
+    }
+
+    /// Keep the savepoint's changes, as part of the transaction it is in;
+    /// a savepoint that began the transaction commits it. A savepoint in
+    /// which a statement failed cannot be kept: it is rolled back, and
+    /// `RolledBack` is returned.
+    public commit(mut this) -> Result<(), PostgresError> {
+        this.finished = true;
+        if (this.connection.transaction_status() == TransactionStatus::Failed) {
+            this.undo()?;
+            return Result::Err(PostgresError::RolledBack);
+        }
+        this.connection.execute_batch("RELEASE cryo_postgres_savepoint")?;
+        if (this.outermost) {
+            return commit_on(this.connection);
+        }
+        return Result::Ok(());
+    }
+
+    /// Undo the savepoint's changes, reporting an error; dropping the
+    /// savepoint undoes them too.
+    public rollback(mut this) -> Result<(), PostgresError> {
+        this.finished = true;
+        return this.undo();
+    }
+
+    /// Open a savepoint inside this one.
+    public savepoint(mut &this) -> Result<Savepoint, PostgresError> {
+        return Savepoint::begin(this.connection);
+    }
+
+    private undo(&this) -> Result<(), PostgresError> {
+        if (this.outermost) {
+            return this.connection.execute_batch("ROLLBACK");
+        }
+        return this.connection.execute_batch("ROLLBACK TO cryo_postgres_savepoint; RELEASE cryo_postgres_savepoint");
+    }
+}
+
+implement trait Deref for struct Savepoint {
+    type Target = Connection;
+
+    deref(&this) -> &Connection {
+        return &*this.connection;
+    }
+}
+
+implement trait Drop for struct Savepoint {
+    drop(mut &this) -> void {
+        if (!this.finished && this.connection.transaction_status() != TransactionStatus::Idle
+                && this.connection.is_open()) {
+            const _: Result<(), PostgresError> = this.undo();
+        }
+    }
+}
+
+// COMMIT the transaction `connection` is in. The server answers COMMIT in
+// a failed transaction by rolling it back, without an error; that is
+// reported as one.
+function commit_on(connection: &Connection) -> Result<(), PostgresError> {
+    const failed: boolean = connection.transaction_status() == TransactionStatus::Failed;
+    connection.execute_batch("COMMIT")?;
+    if (failed) {
+        return Result::Err(PostgresError::RolledBack);
+    }
+    return Result::Ok(());
+}

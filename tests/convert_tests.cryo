@@ -1,0 +1,248 @@
+![config(testing)]
+namespace convert_tests;
+
+import Postgres::{ Connection, FromSql, FromSqlError, ParameterSlot, PostgresError, Row, ToSql, Type, Value, ValueRef };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_false, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function connect() -> Connection {
+    const url: String = env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+    return Connection::connect(url.as_str()).unwrap();
+}
+
+// The one value `sql` selects, read as `T`.
+function select_one<T>(db: &Connection, sql: Str) -> Result<T, PostgresError>
+where T: FromSql
+{
+    return db.query_row(sql, [], (row: &Row) -> Result<T, PostgresError> { return row.get::<T>(0); });
+}
+
+// `value` sent as $1 and read back as `T`.
+function round_trip<T, V>(db: &Connection, value: &V) -> T
+where T: FromSql, V: ToSql
+{
+    return db.query_row("select $1", [value], (row: &Row) -> Result<T, PostgresError> { return row.get::<T>(0); }).unwrap();
+}
+
+![test]
+function integers_round_trip_at_every_width() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const small: i16 = -32768;
+    const middle: i32 = 2147483647;
+    const large: i64 = -9223372036854775807;
+    const tiny: i8 = -128;
+    const byte: u8 = 255;
+    const word: u32 = 4294967295;
+    expect_equal(round_trip::<i16, i16>(&db, &small), small)?;
+    expect_equal(round_trip::<i32, i32>(&db, &middle), middle)?;
+    expect_equal(round_trip::<i64, i64>(&db, &large), large)?;
+    expect_equal(round_trip::<i8, i8>(&db, &tiny), tiny)?;
+    expect_equal(round_trip::<u8, u8>(&db, &byte), byte)?;
+    return expect_equal(round_trip::<u32, u32>(&db, &word), word);
+}
+
+![test]
+function integers_are_sent_as_their_own_type() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const small: i16 = 1;
+    const middle: i32 = 1;
+    const large: i64 = 1;
+    const types: String = db.query_row("select pg_typeof($1)::text || ',' || pg_typeof($2)::text || ',' || pg_typeof($3)::text",
+        [&small, &middle, &large], (row: &Row) -> Result<String, PostgresError> { return row.get::<String>(0); }).unwrap();
+    return expect_equal(types, String::from("smallint,integer,bigint"));
+}
+
+![test]
+function an_integer_too_large_for_its_type_is_refused() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const read: Result<i16, PostgresError> = select_one::<i16>(&db, "select 40000");
+    expect_true(read.unwrap_err() == PostgresError::ColumnConversion(0, FromSqlError::OutOfRange(String::from("40000"))), "out of range")?;
+    const negative: Result<u32, PostgresError> = select_one::<u32>(&db, "select -1");
+    expect_true(negative.is_err(), "a negative u32")?;
+    const huge: u64 = 18446744073709551615;
+    const sent: Result<i64, PostgresError> = db.query_row("select $1", [&huge],
+        (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); });
+    return expect_true(match (sent.unwrap_err()) { PostgresError::ParameterOutOfRange(1, _) => { true } _ => { false } }, "u64 past i64");
+}
+
+![test]
+function a_whole_numeric_reads_as_an_integer() -> Result<(), TestError> {
+    const db: Connection = connect();
+    expect_equal(select_one::<i64>(&db, "select sum(x) from (values (9000000000::int8), (1::int8)) v(x)").unwrap(), 9000000001 as i64)?;
+    const fraction: Result<i64, PostgresError> = select_one::<i64>(&db, "select 1.5::numeric");
+    expect_true(match (fraction.unwrap_err()) { PostgresError::ColumnConversion(0, FromSqlError::InvalidValue(_)) => { true } _ => { false } }, "a fraction")?;
+    const vast: Result<i64, PostgresError> = select_one::<i64>(&db, "select 99999999999999999999::numeric");
+    return expect_true(match (vast.unwrap_err()) { PostgresError::ColumnConversion(0, FromSqlError::OutOfRange(_)) => { true } _ => { false } }, "too large");
+}
+
+![test]
+function text_does_not_read_as_a_number() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const read: Result<i64, PostgresError> = select_one::<i64>(&db, "select '12'::text");
+    return expect_true(read.unwrap_err() == PostgresError::ColumnConversion(0, FromSqlError::InvalidType(Type::TEXT)), "text is not an integer");
+}
+
+![test]
+function floats_round_trip_with_the_special_values() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const third: f64 = 1.0 / 3.0;
+    expect_equal(round_trip::<f64, f64>(&db, &third), third)?;
+    const tiny: f64 = 5e-324;
+    expect_equal(round_trip::<f64, f64>(&db, &tiny), tiny)?;
+    const infinity: f64 = f64::INFINITY;
+    expect_equal(round_trip::<f64, f64>(&db, &infinity), infinity)?;
+    const negative_infinity: f64 = f64::NEGATIVE_INFINITY;
+    expect_equal(round_trip::<f64, f64>(&db, &negative_infinity), negative_infinity)?;
+    const not_a_number: f64 = f64::NAN;
+    expect_true(round_trip::<f64, f64>(&db, &not_a_number).is_nan(), "NaN")?;
+    const single: f32 = 0.1;
+    expect_equal(round_trip::<f32, f32>(&db, &single), single)?;
+    return expect_equal(select_one::<f64>(&db, "select 2.5::numeric").unwrap(), 2.5);
+}
+
+![test]
+function booleans_round_trip() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const yes: boolean = true;
+    const no: boolean = false;
+    expect_true(round_trip::<boolean, boolean>(&db, &yes), "true")?;
+    expect_false(round_trip::<boolean, boolean>(&db, &no), "false")?;
+    const read: Result<boolean, PostgresError> = select_one::<boolean>(&db, "select 1");
+    return expect_true(read.is_err(), "an integer is not a boolean");
+}
+
+![test]
+function text_round_trips_whatever_it_holds() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const words: Str = "héllo, wörld ✓ 日本";
+    expect_equal(round_trip::<String, Str>(&db, &words), String::from_str(words))?;
+    const empty: Str = "";
+    const read: Option<String> = round_trip::<Option<String>, Str>(&db, &empty);
+    expect_equal(read.unwrap(), String::new())?;
+    const owned: String = String::from("owned");
+    expect_equal(round_trip::<String, String>(&db, &owned), owned)?;
+    const literal: string = "literal";
+    return expect_equal(round_trip::<String, string>(&db, &literal), String::from("literal"));
+}
+
+![test]
+function text_holding_nul_is_refused() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const text: String = String::from_str(Str::from_raw("a\0b" as u8*, 3));
+    const sent: Result<String, PostgresError> = db.query_row("select $1", [&text],
+        (row: &Row) -> Result<String, PostgresError> { return row.get::<String>(0); });
+    return expect_true(match (sent.unwrap_err()) { PostgresError::ContainsNul(_) => { true } _ => { false } }, "NUL refused");
+}
+
+![test]
+function text_is_read_as_any_type_the_server_can() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table t(d date, u uuid, j jsonb, n numeric(10, 2), ts timestamptz)").unwrap();
+    const day: Str = "2026-12-09";
+    const id: Str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    const document: Str = "{\"b\": 2, \"a\": 1}";
+    const amount: Str = "12.345";
+    const moment: Str = "2026-12-09 22:15:00+00";
+    db.execute("insert into t values ($1, $2, $3, $4, $5)", [&day, &id, &document, &amount, &moment]).unwrap();
+    expect_equal(select_one::<String>(&db, "select d from t").unwrap(), String::from("2026-12-09"))?;
+    expect_equal(select_one::<String>(&db, "select u from t").unwrap(), String::from_str(id))?;
+    expect_equal(select_one::<String>(&db, "select j from t").unwrap(), String::from("{\"a\": 1, \"b\": 2}"))?;
+    expect_equal(select_one::<String>(&db, "select n from t").unwrap(), String::from("12.35"))?;
+    return expect_equal(select_one::<String>(&db, "select ts at time zone 'UTC' from t").unwrap(), String::from("2026-12-09 22:15:00"));
+}
+
+![test]
+function bytes_round_trip_every_byte() -> Result<(), TestError> {
+    const db: Connection = connect();
+    mut bytes: Array<u8> = Array::new();
+    for (value in 0..256) {
+        bytes.push(value as u8);
+    }
+    expect_equal(round_trip::<Array<u8>, Array<u8>>(&db, &bytes), bytes.clone())?;
+    const empty: Array<u8> = Array::new();
+    const read: Option<Array<u8>> = round_trip::<Option<Array<u8>>, Array<u8>>(&db, &empty);
+    expect_equal(read.unwrap().length(), 0 as i64)?;
+    // The older output form, which a server may be set to write.
+    db.execute_batch("set bytea_output = 'escape'").unwrap();
+    expect_equal(round_trip::<Array<u8>, Array<u8>>(&db, &bytes), bytes)?;
+    const text: Result<String, PostgresError> = select_one::<String>(&db, "select '\\x00'::bytea");
+    return expect_true(text.is_err(), "bytes are not text");
+}
+
+![test]
+function none_is_null_both_ways() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const missing: Option<i64> = Option::None;
+    const read: Option<i64> = round_trip::<Option<i64>, Option<i64>>(&db, &missing);
+    expect_none(&read, "NULL read as None")?;
+    const present: Option<i64> = Option::Some(5);
+    expect_equal(round_trip::<Option<i64>, Option<i64>>(&db, &present).unwrap(), 5 as i64)?;
+    const forced: Result<i64, PostgresError> = select_one::<i64>(&db, "select null::int8");
+    return expect_true(forced.unwrap_err() == PostgresError::ColumnConversion(0, FromSqlError::UnexpectedNull), "NULL is not an i64");
+}
+
+![test]
+function values_take_the_form_of_their_type() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const row: Array<Value> = db.query_row("select true, 7::int2, 2.5::float8, 'x'::text, '\\x0102'::bytea, null::int4, 1.5::numeric", [],
+        (row: &Row) -> Result<Array<Value>, PostgresError> {
+            mut values: Array<Value> = Array::new();
+            for (position in 0..row.column_count()) {
+                values.push(row.get::<Value>(position)?);
+            }
+            return Result::Ok(values);
+        }).unwrap();
+    expect_true(row.get_reference(0).unwrap().clone() == Value::Boolean(true), "boolean")?;
+    expect_true(row.get_reference(1).unwrap().clone() == Value::Integer(7), "integer")?;
+    expect_true(row.get_reference(2).unwrap().clone() == Value::Real(2.5), "real")?;
+    expect_true(row.get_reference(3).unwrap().clone() == Value::Text(String::from("x")), "text")?;
+    mut bytes: Array<u8> = Array::new();
+    bytes.push(1 as u8);
+    bytes.push(2 as u8);
+    expect_true(row.get_reference(4).unwrap().clone() == Value::Bytes(bytes), "bytes")?;
+    expect_true(row.get_reference(5).unwrap().clone() == Value::Null, "null")?;
+    expect_true(row.get_reference(6).unwrap().clone() == Value::Text(String::from("1.5")), "numeric as text")?;
+    const sent: Value = Value::Integer(9);
+    return expect_true(round_trip::<Value, Value>(&db, &sent) == Value::Integer(9), "a value sent");
+}
+
+![test]
+function a_borrowed_value_says_its_type() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const as_expected: boolean = db.query_row("select 'abc'::varchar, null::date", [], (row: &Row) -> Result<boolean, PostgresError> {
+        const text: ValueRef = row.get_ref(0)?;
+        const nothing: ValueRef = row.get_ref(1)?;
+        return Result::Ok(text.value_type() == Type::VARCHAR && text.text().unwrap() == Str::new("abc")
+                          && nothing.is_null() && nothing.value_type() == Type::DATE && row.is_null(1)?);
+    }).unwrap();
+    return expect_true(as_expected, "borrowed values");
+}
+
+type struct Celsius {
+    degrees: f64;
+}
+
+implement trait ToSql for struct Celsius {
+    bind_to(&this, slot: mut &ParameterSlot) -> Result<(), PostgresError> {
+        return slot.bind_f64(this.degrees);
+    }
+}
+
+implement trait FromSql for struct Celsius {
+    static from_sql(value: ValueRef) -> Result<Celsius, FromSqlError> {
+        return Result::Ok(Celsius { degrees: f64::from_sql(value)? });
+    }
+}
+
+![test]
+function a_program_type_is_sent_and_read() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const warm: Celsius = Celsius { degrees: 21.5 };
+    const read: Celsius = round_trip::<Celsius, Celsius>(&db, &warm);
+    return expect_equal(read.degrees, 21.5);
+}

@@ -1,10 +1,60 @@
-///! The `.` library.  A program that depends on it imports
-///! `Main`, the namespace this file declares; every other file of
-///! the library declares a namespace below it (`Main::<name>`).
+///! `cryo-postgres`: PostgreSQL databases from Cryo.
+///!
+///! A `Connection` connects to a server; `execute`, `query` and `prepare`
+///! run SQL on it, with parameters ($1, $2, ...) sent from Cryo values
+///! (`ToSql`) and columns read back as Cryo values (`FromSql`).
+///! Connections and results are released when their owners are dropped,
+///! transactions roll back unless committed, and every failure is a
+///! `PostgresError`, which carries the server's SQLSTATE and message
+///! fields.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, PostgresError, Row };
+///! import std::collections::str::{ Str };
+///!
+///! function age_of(name: Str) -> Result<i32, PostgresError> {
+///!     const db: Connection = Connection::connect("postgresql://app@localhost/app")?;
+///!     db.execute_batch("create table if not exists people(name text primary key, age integer)")?;
+///!     const age: i32 = 36;
+///!     db.execute("insert into people(name, age) values ($1, $2) on conflict do nothing", [&name, &age])?;
+///!     return db.query_row("select age from people where name = $1", [&name],
+///!         (row: &Row) -> Result<i32, PostgresError> { return row.get::<i32>(0); });
+///! }
+///! ```
+///!
+///! The raw C interface is `Postgres::ffi`, libpq, for what this library
+///! does not cover.
 
-namespace Main;
+namespace Postgres;
 
-/// The sum of `a` and `b`.
-public function add(a: int, b: int) -> int {
-    return a + b;
+import Postgres::ffi;
+
+module ffi;
+module {
+    connection;
+    convert;
+    copy;
+    error;
+    notification;
+    rows;
+    statement;
+    transaction;
+    types;
+    value;
+}
+
+export Postgres::connection::{ Connection, TransactionStatus };
+export Postgres::convert::{ FromSql, ParameterSlot, ToSql };
+export Postgres::copy::{ CopyIn, CopyOut };
+export Postgres::error::{ DbError, FromSqlError, PostgresError, SqlState };
+export Postgres::notification::{ Notification };
+export Postgres::rows::{ Row, RowIterator, Rows };
+export Postgres::statement::{ Statement };
+export Postgres::transaction::{ IsolationLevel, Savepoint, Transaction, TransactionOptions };
+export Postgres::types::{ Type };
+export Postgres::value::{ Value, ValueRef };
+
+/// The version of the libpq linked in, as a number: 180007 for 18.7.
+public function libpq_version() -> i32 {
+    return ffi::PQlibVersion();
 }

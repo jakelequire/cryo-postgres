@@ -1,0 +1,104 @@
+![config(testing)]
+namespace error_tests;
+
+import Postgres::{ Connection, DbError, PostgresError, SqlState };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function connect() -> Connection {
+    const url: String = env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+    return Connection::connect(url.as_str()).unwrap();
+}
+
+![test]
+function a_unique_violation_names_its_constraint() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table users(name text constraint users_name_key unique)").unwrap();
+    const name: Str = "ada";
+    db.execute("insert into users values ($1)", [&name]).unwrap();
+    const error: PostgresError = db.execute("insert into users values ($1)", [&name]).unwrap_err();
+    expect_true(error.code() == Option::Some(SqlState::UNIQUE_VIOLATION), "a unique violation")?;
+    const database: &DbError = error.as_database_error().unwrap();
+    expect_equal(String::from_str(database.severity()), String::from("ERROR"))?;
+    expect_equal(String::from_str(database.constraint().unwrap()), String::from("users_name_key"))?;
+    expect_equal(String::from_str(database.table().unwrap()), String::from("users"))?;
+    expect_true(database.detail().unwrap().contains("(name)=(ada)"), "the detail names the key")?;
+    expect_true(database.message().contains("users_name_key"), "the message")?;
+    return expect_true(error.code().unwrap().class() == SqlState::INTEGRITY_CONSTRAINT_VIOLATION, "class 23");
+}
+
+![test]
+function a_not_null_violation_names_its_column() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table t(x integer not null)").unwrap();
+    const missing: Option<i32> = Option::None;
+    const error: PostgresError = db.execute("insert into t values ($1)", [&missing]).unwrap_err();
+    expect_true(error.code() == Option::Some(SqlState::NOT_NULL_VIOLATION), "NOT NULL")?;
+    return expect_equal(String::from_str(error.as_database_error().unwrap().column().unwrap()), String::from("x"));
+}
+
+![test]
+function a_missing_table_is_undefined_table() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const error: PostgresError = db.execute("select * from cryo_postgres_no_such_table", []).unwrap_err();
+    expect_true(error.code() == Option::Some(SqlState::UNDEFINED_TABLE), "42P01")?;
+    return expect_equal(error.as_database_error().unwrap().position(), Option::Some(15));
+}
+
+![test]
+function a_raised_error_carries_every_field() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const error: PostgresError = db.execute_batch(
+        "do $$ begin raise exception 'boom' using detail = 'the detail', hint = 'the hint', errcode = 'P0001'; end $$")
+        .unwrap_err();
+    const database: &DbError = error.as_database_error().unwrap();
+    expect_true(database.code() == SqlState::RAISE_EXCEPTION, "P0001")?;
+    expect_equal(String::from_str(database.message()), String::from("boom"))?;
+    expect_equal(String::from_str(database.detail().unwrap()), String::from("the detail"))?;
+    expect_equal(String::from_str(database.hint().unwrap()), String::from("the hint"))?;
+    expect_true(database.context().unwrap().contains("PL/pgSQL"), "where it was raised")?;
+    return expect_equal(f"{error}", String::from("ERROR: boom (SQLSTATE P0001)\nDETAIL: the detail\nHINT: the hint"));
+}
+
+![test]
+function a_custom_sqlstate_is_kept() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const error: PostgresError = db.execute_batch("do $$ begin raise exception 'custom' using errcode = 'AB123'; end $$").unwrap_err();
+    return expect_equal(error.code().unwrap().code(), String::from("AB123"));
+}
+
+![test]
+function a_division_by_zero_is_reported() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const zero: i32 = 0;
+    const error: PostgresError = db.execute("select 1 / $1", [&zero]).unwrap_err();
+    expect_true(error.code() == Option::Some(SqlState::DIVISION_BY_ZERO), "22012")?;
+    return expect_true(!error.is_transient(), "not worth running again");
+}
+
+![test]
+function sqlstates_read_and_write_their_codes() -> Result<(), TestError> {
+    expect_true(SqlState::from_code("23505") == Option::Some(SqlState::UNIQUE_VIOLATION), "read")?;
+    expect_equal(SqlState::SERIALIZATION_FAILURE.code(), String::from("40001"))?;
+    expect_equal(f"{SqlState::UNDEFINED_TABLE}", String::from("42P01"))?;
+    expect_true(SqlState::DEADLOCK_DETECTED.class() == SqlState::TRANSACTION_ROLLBACK, "class 40")?;
+    expect_none(&SqlState::from_code("2350"), "too short")?;
+    return expect_none(&SqlState::from_code("23a05"), "lower case");
+}
+
+![test]
+function library_errors_have_no_sqlstate() -> Result<(), TestError> {
+    expect_none(&PostgresError::QueryReturnedNoRows.code(), "no code")?;
+    return expect_equal(f"{PostgresError::ParameterCountMismatch(2, 1)}", String::from("the statement has 2 parameters, and 1 were given"));
+}
+
+![test]
+function a_failed_statement_leaves_the_connection_usable() -> Result<(), TestError> {
+    const db: Connection = connect();
+    expect_true(db.execute("select * from cryo_postgres_no_such_table", []).is_err(), "fails")?;
+    return expect_equal(db.execute("select 1", []).unwrap(), 1 as u64);
+}

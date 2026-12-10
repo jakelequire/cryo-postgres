@@ -1,0 +1,156 @@
+///! Prepared statements. A `Statement` is SQL the server has parsed and
+///! planned once, from `Connection.prepare`, and runs as many times as
+///! wanted with new parameters. The server decides each parameter's type
+///! from the SQL, and values are sent as those types.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, PostgresError, Statement };
+///! import std::collections::str::{ Str };
+///!
+///! function add_people(db: &Connection, names: &Array<Str>) -> Result<(), PostgresError> {
+///!     const insert: Statement = db.prepare("insert into people(name) values ($1)")?;
+///!     for (name in names.iterate_references()) {
+///!         insert.execute([name])?;
+///!     }
+///!     return Result::Ok(());
+///! }
+///! ```
+
+namespace Postgres::statement;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+
+import Postgres::ffi;
+import Postgres::connection::{ Connection };
+import Postgres::convert::{ ParameterList, ToSql };
+import Postgres::error::{ PostgresError };
+import Postgres::rows::{ Row, Rows };
+import Postgres::types::{ Type };
+
+/// A statement prepared on the server. It is closed when it is dropped,
+/// and it borrows the connection that prepared it, which must outlive it.
+public type struct Statement {
+    private connection: &Connection;
+    private name: String;
+    // The server's description: the parameters' types, and the result's
+    // columns as `Rows` with none.
+    private description: Rows;
+    private parameter_types: Array<Type>;
+
+    internal static new(connection: &Connection, name: String, description: mut ffi::PGresult*) -> Statement {
+        mut parameter_types: Array<Type> = Array::new();
+        for (position in 0..ffi::PQnparams(description)) {
+            parameter_types.push(Type::from_oid(ffi::PQparamtype(description, position)));
+        }
+        return Statement {
+            connection: connection, name: name, description: Rows::new(description),
+            parameter_types: parameter_types,
+        };
+    }
+
+    /// The connection that prepared this statement.
+    public connection(&this) -> &Connection {
+        return this.connection;
+    }
+
+    /// The name the statement is prepared under on the server.
+    public name(&this) -> Str {
+        return this.name.as_str();
+    }
+
+    // ---- parameters ----------------------------------------------------
+
+    /// How many parameters the statement has.
+    public parameter_count(&this) -> i32 {
+        return this.parameter_types.length() as i32;
+    }
+
+    /// The type the server decided for each parameter, $1 first.
+    public parameter_types(&this) -> &Array<Type> {
+        return &this.parameter_types;
+    }
+
+    // ---- columns -------------------------------------------------------
+
+    /// How many columns the statement's result has; 0 for a statement that
+    /// returns no rows.
+    public column_count(&this) -> i32 {
+        return this.description.column_count();
+    }
+
+    /// The name of the result column at `position` (from 0).
+    public column_name(&this, position: i32) -> Result<String, PostgresError> {
+        return this.description.column_name(position);
+    }
+
+    /// Every result column's name, in order.
+    public column_names(&this) -> Array<String> {
+        return this.description.column_names();
+    }
+
+    /// The type of the result column at `position` (from 0).
+    public column_type(&this, position: i32) -> Result<Type, PostgresError> {
+        return this.description.column_type(position);
+    }
+
+    // ---- running -------------------------------------------------------
+
+    /// Run the statement with `parameters` and return how many rows it
+    /// inserted, updated, deleted or returned.
+    public execute(&this, parameters: [virtual &ToSql]) -> Result<u64, PostgresError> {
+        const rows: Rows = this.query(parameters)?;
+        return Result::Ok(rows.rows_affected());
+    }
+
+    /// Run the statement with `parameters` and return every row it returns.
+    /// There must be as many parameters as the statement has.
+    public query(&this, parameters: [virtual &ToSql]) -> Result<Rows, PostgresError> {
+        const expected: i32 = this.parameter_count();
+        const given: i32 = parameters.length() as i32;
+        if (expected != given) {
+            return Result::Err(PostgresError::ParameterCountMismatch(expected, given));
+        }
+        const list: ParameterList = ParameterList::bind(parameters, &this.parameter_types)?;
+        const handle: mut ffi::PGconn* = this.connection.handle();
+        const result: mut ffi::PGresult* = ffi::PQexecPrepared(handle, this.name.as_c_string() as i8*, list.count(),
+                                                                list.values() as const (const i8*)*,
+                                                                list.lengths(), list.formats(), 0);
+        return this.connection.checked(result);
+    }
+
+    /// Run the statement with `parameters` and read its first row through
+    /// `read`; no row is `QueryReturnedNoRows`.
+    public query_row<T, F>(&this, parameters: [virtual &ToSql], read: F) -> Result<T, PostgresError>
+where F: (&Row) -> Result<T, PostgresError>
+    {
+        const rows: Rows = this.query(parameters)?;
+        return match (rows.first()) {
+            Option::Some(row) => { read(&row) }
+            Option::None => { Result::Err(PostgresError::QueryReturnedNoRows) }
+        };
+    }
+
+    /// Run the statement with `parameters` and read every row it returns
+    /// through `read`, stopping at the first error.
+    public query_map<T, F>(&this, parameters: [virtual &ToSql], read: F) -> Result<Array<T>, PostgresError>
+where F: (&Row) -> Result<T, PostgresError>
+    {
+        const rows: Rows = this.query(parameters)?;
+        mut values: Array<T> = Array::with_capacity(rows.length());
+        for (row in rows.iter()) {
+            values.push(read(&row)?);
+        }
+        return Result::Ok(values);
+    }
+}
+
+implement trait Drop for struct Statement {
+    drop(mut &this) -> void {
+        // A connection that has been lost has nothing to close.
+        if (this.connection.is_open()) {
+            ffi::PQclear(ffi::PQclosePrepared(this.connection.handle(), this.name.as_c_string() as i8*));
+        }
+    }
+}

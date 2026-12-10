@@ -1,0 +1,204 @@
+![config(testing)]
+namespace transaction_tests;
+
+import Postgres::{ Connection, IsolationLevel, PostgresError, Row, Savepoint, SqlState, Transaction, TransactionOptions, TransactionStatus };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+function connect() -> Connection {
+    const url: String = env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+    const db: Connection = Connection::connect(url.as_str()).unwrap();
+    db.execute_batch("create temporary table t(x integer)").unwrap();
+    return db;
+}
+
+function count(db: &Connection) -> i64 {
+    return db.query_row("select count(*) from t", [], (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+}
+
+function insert(db: &Connection, value: i32) -> void {
+    db.execute("insert into t values ($1)", [&value]).unwrap();
+}
+
+![test]
+function a_committed_transaction_is_kept() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        const transaction: Transaction = db.transaction().unwrap();
+        insert(&*transaction, 1);
+        insert(&*transaction, 2);
+        expect_true(transaction.transaction_status() == TransactionStatus::InTransaction, "inside")?;
+        transaction.commit().unwrap();
+    }
+    expect_true(db.transaction_status() == TransactionStatus::Idle, "outside again")?;
+    return expect_equal(count(&db), 2 as i64);
+}
+
+![test]
+function a_dropped_transaction_rolls_back() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        const transaction: Transaction = db.transaction().unwrap();
+        insert(&*transaction, 1);
+    }
+    expect_true(db.transaction_status() == TransactionStatus::Idle, "outside again")?;
+    return expect_equal(count(&db), 0 as i64);
+}
+
+![test]
+function an_explicit_rollback_undoes() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        const transaction: Transaction = db.transaction().unwrap();
+        insert(&*transaction, 1);
+        transaction.rollback().unwrap();
+    }
+    return expect_equal(count(&db), 0 as i64);
+}
+
+// Insert inside a transaction, failing part-way when `fail` says so.
+function insert_two(db: mut &Connection, fail: boolean) -> Result<(), PostgresError> {
+    const transaction: Transaction = db.transaction()?;
+    (*transaction).execute("insert into t values (1)", [])?;
+    if (fail) {
+        (*transaction).execute("insert into t values (1 / 0)", [])?;
+    }
+    (*transaction).execute("insert into t values (2)", [])?;
+    return transaction.commit();
+}
+
+![test]
+function an_error_part_way_leaves_nothing() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    const failed: Result<(), PostgresError> = insert_two(&db, true);
+    expect_true(failed.unwrap_err().code() == Option::Some(SqlState::DIVISION_BY_ZERO), "the error")?;
+    expect_equal(count(&db), 0 as i64)?;
+    insert_two(&db, false).unwrap();
+    return expect_equal(count(&db), 2 as i64);
+}
+
+![test]
+function committing_a_failed_transaction_is_an_error() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        const transaction: Transaction = db.transaction().unwrap();
+        insert(&*transaction, 1);
+        expect_true(transaction.execute("select 1 / 0", []).is_err(), "fails")?;
+        expect_true(transaction.transaction_status() == TransactionStatus::Failed, "failed")?;
+        expect_true(transaction.commit().unwrap_err() == PostgresError::RolledBack, "rolled back")?;
+    }
+    expect_true(db.transaction_status() == TransactionStatus::Idle, "outside again")?;
+    return expect_equal(count(&db), 0 as i64);
+}
+
+![test]
+function a_dropped_savepoint_undoes_only_its_part() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut transaction: Transaction = db.transaction().unwrap();
+        insert(&*transaction, 1);
+        {
+            const savepoint: Savepoint = transaction.savepoint().unwrap();
+            insert(&*savepoint, 2);
+        }
+        {
+            const savepoint: Savepoint = transaction.savepoint().unwrap();
+            insert(&*savepoint, 3);
+            savepoint.commit().unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+    expect_equal(count(&db), 2 as i64)?;
+    const sum: i64 = db.query_row("select sum(x) from t", [], (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+    return expect_equal(sum, 4 as i64);
+}
+
+![test]
+function a_savepoint_recovers_from_an_error() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut transaction: Transaction = db.transaction().unwrap();
+        insert(&*transaction, 1);
+        {
+            const savepoint: Savepoint = transaction.savepoint().unwrap();
+            expect_true(savepoint.execute("insert into t values (1 / 0)", []).is_err(), "fails")?;
+            expect_true(savepoint.commit().unwrap_err() == PostgresError::RolledBack, "the savepoint is undone")?;
+        }
+        expect_true(transaction.transaction_status() == TransactionStatus::InTransaction, "the transaction goes on")?;
+        insert(&*transaction, 2);
+        transaction.commit().unwrap();
+    }
+    return expect_equal(count(&db), 2 as i64);
+}
+
+![test]
+function savepoints_nest() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut outer: Savepoint = db.savepoint().unwrap();
+        insert(&*outer, 1);
+        {
+            mut middle: Savepoint = outer.savepoint().unwrap();
+            insert(&*middle, 2);
+            {
+                const inner: Savepoint = middle.savepoint().unwrap();
+                insert(&*inner, 3);
+                inner.rollback().unwrap();
+            }
+            middle.commit().unwrap();
+        }
+        outer.commit().unwrap();
+    }
+    expect_true(db.transaction_status() == TransactionStatus::Idle, "a savepoint outside a transaction ends the one it began")?;
+    return expect_equal(count(&db), 2 as i64);
+}
+
+![test]
+function a_dropped_outermost_savepoint_rolls_back() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        const savepoint: Savepoint = db.savepoint().unwrap();
+        insert(&*savepoint, 1);
+    }
+    expect_true(db.transaction_status() == TransactionStatus::Idle, "outside again")?;
+    return expect_equal(count(&db), 0 as i64);
+}
+
+![test]
+function options_set_the_isolation_level_and_access() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        const options: TransactionOptions = TransactionOptions::new()
+            .isolation_level(IsolationLevel::Serializable).read_only(true);
+        const transaction: Transaction = db.transaction_with(options).unwrap();
+        const level: String = transaction.query_row("show transaction_isolation", [],
+            (row: &Row) -> Result<String, PostgresError> { return row.get::<String>(0); }).unwrap();
+        expect_equal(level, String::from("serializable"))?;
+        // A read-only transaction may still write temporary tables, so it is a
+        // new table that is refused.
+        const refused: PostgresError = transaction.execute("create table cryo_postgres_refused(x integer)", []).unwrap_err();
+        expect_true(refused.code() == Option::Some(SqlState::READ_ONLY_SQL_TRANSACTION), "read only")?;
+    }
+    {
+        const options: TransactionOptions = TransactionOptions::new().isolation_level(IsolationLevel::RepeatableRead);
+        const transaction: Transaction = db.transaction_with(options).unwrap();
+        const level: String = transaction.query_row("show transaction_isolation", [],
+            (row: &Row) -> Result<String, PostgresError> { return row.get::<String>(0); }).unwrap();
+        expect_equal(level, String::from("repeatable read"))?;
+        transaction.commit().unwrap();
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_serialization_failure_is_transient() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const error: PostgresError = db.execute_batch(
+        "do $$ begin raise exception 'conflict' using errcode = 'serialization_failure'; end $$").unwrap_err();
+    expect_true(error.code() == Option::Some(SqlState::SERIALIZATION_FAILURE), "40001")?;
+    return expect_true(error.is_transient(), "worth running again");
+}

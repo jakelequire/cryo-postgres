@@ -1,0 +1,114 @@
+![config(testing)]
+namespace copy_tests;
+
+import Postgres::{ Connection, CopyIn, CopyOut, PostgresError, Row, SqlState };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function connect() -> Connection {
+    const url: String = env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+    const db: Connection = Connection::connect(url.as_str()).unwrap();
+    db.execute_batch("create temporary table people(name text not null, age integer)").unwrap();
+    return db;
+}
+
+function count(db: &Connection) -> i64 {
+    return db.query_row("select count(*) from people", [], (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+}
+
+![test]
+function copies_rows_in() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut writer: CopyIn = db.copy_in("copy people(name, age) from stdin (format csv)").unwrap();
+        writer.write_str("Ada,36\nGrace,").unwrap();
+        // A row may be split across writes.
+        writer.write_str("45\n\"Lovelace, Ada\",\n").unwrap();
+        expect_equal(writer.finish().unwrap(), 3 as u64)?;
+    }
+    expect_equal(count(&db), 3 as i64)?;
+    const age: Option<i32> = db.query_row("select age from people where name = 'Lovelace, Ada'", [],
+        (row: &Row) -> Result<Option<i32>, PostgresError> { return row.get::<Option<i32>>(0); }).unwrap();
+    return expect_none(&age, "an empty CSV field is NULL");
+}
+
+![test]
+function a_dropped_copy_keeps_nothing() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut writer: CopyIn = db.copy_in("copy people(name, age) from stdin").unwrap();
+        writer.write_str("Ada\t36\n").unwrap();
+    }
+    expect_equal(count(&db), 0 as i64)?;
+    {
+        mut writer: CopyIn = db.copy_in("copy people(name, age) from stdin").unwrap();
+        writer.write_str("Ada\t36\n").unwrap();
+        writer.cancel().unwrap();
+    }
+    return expect_equal(count(&db), 0 as i64);
+}
+
+![test]
+function bad_data_is_reported_at_finish() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut writer: CopyIn = db.copy_in("copy people(name, age) from stdin (format csv)").unwrap();
+        writer.write_str("Ada,36\nGrace,old\n").unwrap();
+        const error: PostgresError = writer.finish().unwrap_err();
+        expect_true(error.code() == Option::Some(SqlState::INVALID_TEXT_REPRESENTATION), "a bad integer")?;
+    }
+    expect_equal(count(&db), 0 as i64)?;
+    return expect_equal(db.execute("select 1", []).unwrap(), 1 as u64);
+}
+
+![test]
+function copies_rows_out() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    db.execute_batch("insert into people values ('Ada', 36), ('Grace', 45)").unwrap();
+    {
+        const reader: CopyOut = db.copy_out("copy (select name, age from people order by age) to stdout (format csv)").unwrap();
+        expect_equal(reader.read_all_text().unwrap(), String::from("Ada,36\nGrace,45\n"))?;
+    }
+    {
+        mut reader: CopyOut = db.copy_out("copy people to stdout").unwrap();
+        mut rows: i64 = 0;
+        loop {
+            match (reader.read_row().unwrap()) {
+                Option::Some(row) => {
+                    expect_equal(row.get(row.length() - 1).unwrap(), '\n' as u8)?;
+                    rows = rows + 1;
+                }
+                Option::None => { break; }
+            }
+        }
+        expect_equal(rows, 2 as i64)?;
+    }
+    return expect_equal(count(&db), 2 as i64);
+}
+
+![test]
+function a_copy_out_dropped_early_leaves_the_connection_usable() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    {
+        mut reader: CopyOut = db.copy_out("copy (select g from generate_series(1, 10000) g) to stdout").unwrap();
+        expect_true(reader.read_row().unwrap().is_some(), "a first row")?;
+    }
+    return expect_equal(count(&db), 0 as i64);
+}
+
+![test]
+function a_copy_run_as_a_statement_is_refused() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    const refused: Result<u64, PostgresError> = db.execute("copy people from stdin", []);
+    expect_true(match (refused.unwrap_err()) { PostgresError::UnexpectedResult(_) => { true } _ => { false } }, "refused")?;
+    const out: Result<u64, PostgresError> = db.execute("copy people to stdout", []);
+    expect_true(out.is_err(), "a COPY out too")?;
+    expect_equal(count(&db), 0 as i64)?;
+    const wrong: Result<CopyIn, PostgresError> = db.copy_in("select 1");
+    return expect_true(wrong.is_err(), "not a COPY");
+}

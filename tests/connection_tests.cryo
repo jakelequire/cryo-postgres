@@ -1,0 +1,188 @@
+![config(testing)]
+namespace connection_tests;
+
+import Postgres;
+import Postgres::{ Connection, PostgresError, Row, Rows, SqlState, TransactionStatus, Type };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_false, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+// The test server: `CRYO_POSTGRES_TEST_URL`, or a local one on port 54329.
+function test_url() -> String {
+    return env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+}
+
+function connect() -> Connection {
+    return Connection::connect(test_url().as_str()).unwrap();
+}
+
+![test]
+function reports_the_linked_libpq() -> Result<(), TestError> {
+    return expect_true(Postgres::libpq_version() >= 180000, "libpq 18 or later");
+}
+
+![test]
+function connects_and_reports_the_session() -> Result<(), TestError> {
+    const db: Connection = connect();
+    expect_true(db.is_open(), "open")?;
+    expect_true(db.server_version() >= 120000, "a supported server")?;
+    expect_true(db.backend_pid() > 0, "a server process")?;
+    expect_true(db.transaction_status() == TransactionStatus::Idle, "idle")?;
+    expect_equal(db.parameter_status("client_encoding").unwrap(), String::from("UTF8"))?;
+    expect_none(&db.parameter_status("no_such_setting"), "an unknown setting")?;
+    return expect_false(db.user().as_str().is_empty(), "a user");
+}
+
+![test]
+function selects_with_parameters() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const addend: i32 = 41;
+    const value: i32 = db.query_row("select 1 + $1", [&addend],
+        (row: &Row) -> Result<i32, PostgresError> { return row.get::<i32>(0); }).unwrap();
+    return expect_equal(value, 42);
+}
+
+![test]
+function an_unreachable_server_is_a_connection_error() -> Result<(), TestError> {
+    const refused: Result<Connection, PostgresError> =
+        Connection::connect("host=localhost port=1 dbname=x user=x connect_timeout=2");
+    const error: PostgresError = refused.unwrap_err();
+    expect_true(error.code().is_none(), "no SQLSTATE")?;
+    return expect_true(match (error) { PostgresError::Connection(_) => { true } _ => { false } }, "a connection error");
+}
+
+![test]
+function a_missing_database_is_reported() -> Result<(), TestError> {
+    const url: String = f"{test_url()} dbname=cryo_postgres_no_such_database";
+    const error: PostgresError = Connection::connect(url.as_str()).unwrap_err();
+    return expect_true(f"{error}".as_str().contains("cryo_postgres_no_such_database"), "names the database");
+}
+
+![test]
+function a_connection_string_holding_nul_is_refused() -> Result<(), TestError> {
+    const text: String = String::from_str(Str::from_raw("host=a\0b" as u8*, 8));
+    const refused: Result<Connection, PostgresError> = Connection::connect(text.as_str());
+    return expect_true(match (refused.unwrap_err()) { PostgresError::ContainsNul(_) => { true } _ => { false } }, "NUL refused");
+}
+
+![test]
+function execute_reports_rows_affected() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table t(x integer)").unwrap();
+    expect_equal(db.execute("insert into t values (1), (2), (3)", []).unwrap(), 3 as u64)?;
+    const limit: i32 = 2;
+    expect_equal(db.execute("update t set x = x * 10 where x >= $1", [&limit]).unwrap(), 2 as u64)?;
+    expect_equal(db.execute("delete from t where x = 1", []).unwrap(), 1 as u64)?;
+    return expect_equal(db.execute("create temporary table u(y integer)", []).unwrap(), 0 as u64);
+}
+
+![test]
+function execute_batch_runs_every_statement() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table t(x integer); insert into t values (1); insert into t values (2);").unwrap();
+    const total: i64 = db.query_row("select sum(x) from t", [],
+        (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+    return expect_equal(total, 3 as i64);
+}
+
+![test]
+function a_failing_batch_keeps_none_of_it() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table t(x integer)").unwrap();
+    expect_true(db.execute_batch("insert into t values (1); select 1/0;").is_err(), "the batch fails")?;
+    const count: i64 = db.query_row("select count(*) from t", [],
+        (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+    return expect_equal(count, 0 as i64);
+}
+
+![test]
+function query_returns_every_row_and_its_columns() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const rows: Rows = db.query("select g as n, 'row ' || g as label from generate_series(1, 3) g order by g", []).unwrap();
+    expect_equal(rows.length(), 3 as i64)?;
+    expect_equal(rows.column_count(), 2)?;
+    expect_equal(rows.column_name(1).unwrap(), String::from("label"))?;
+    expect_true(rows.column_type(0).unwrap() == Type::INT4, "n is int4")?;
+    expect_true(rows.column_type(1).unwrap() == Type::TEXT, "label is text")?;
+    expect_equal(rows.command_tag(), String::from("SELECT 3"))?;
+    mut labels: Array<String> = Array::new();
+    for (row in rows.iter()) {
+        labels.push(row.get::<String>("label").unwrap());
+    }
+    expect_equal(labels.length(), 3 as i64)?;
+    expect_equal(labels.get_reference(2).unwrap().clone(), String::from("row 3"))?;
+    expect_none(&rows.get(3), "no fourth row")?;
+    return expect_true(match (rows.column_position_of("missing")) {
+        Result::Err(PostgresError::InvalidColumnName(_)) => { true }
+        _ => { false }
+    }, "an unknown column");
+}
+
+![test]
+function query_row_with_no_rows_is_an_error() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const read: Result<i32, PostgresError> = db.query_row("select 1 where false", [],
+        (row: &Row) -> Result<i32, PostgresError> { return row.get::<i32>(0); });
+    return expect_true(read.unwrap_err() == PostgresError::QueryReturnedNoRows, "no rows");
+}
+
+![test]
+function query_map_reads_every_row() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const squares: Array<i64> = db.query_map("select (g * g)::int8 from generate_series(1, 4) g order by g", [],
+        (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+    expect_equal(squares.length(), 4 as i64)?;
+    return expect_equal(squares.get(3).unwrap(), 16 as i64);
+}
+
+![test]
+function an_empty_statement_returns_no_rows() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const rows: Rows = db.query("", []).unwrap();
+    return expect_true(rows.is_empty(), "no rows");
+}
+
+![test]
+function quotes_identifiers_and_literals() -> Result<(), TestError> {
+    const db: Connection = connect();
+    expect_equal(db.escape_identifier("my \"table\"").unwrap(), String::from("\"my \"\"table\"\"\""))?;
+    expect_equal(db.escape_literal("it's").unwrap(), String::from("'it''s'"))?;
+    const name: String = db.escape_identifier("Mixed Case").unwrap();
+    const create: String = f"create temporary table {name}(x integer)";
+    db.execute_batch(create.as_str()).unwrap();
+    const select: String = f"select count(*) from {name}";
+    const count: i64 = db.query_row(select.as_str(), [],
+        (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+    return expect_equal(count, 0 as i64);
+}
+
+![test]
+function reset_connects_again() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const before: i32 = db.backend_pid();
+    db.reset().unwrap();
+    expect_true(db.is_open(), "open again")?;
+    return expect_true(db.backend_pid() != before, "a new server process");
+}
+
+![test]
+function a_terminated_session_is_a_connection_error() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const other: Connection = connect();
+    const pid: i32 = db.backend_pid();
+    other.execute("select pg_terminate_backend($1)", [&pid]).unwrap();
+    const error: PostgresError = db.execute("select 1", []).unwrap_err();
+    expect_true(error.code().is_none() || error.code() == Option::Some(SqlState::ADMIN_SHUTDOWN), "lost")?;
+    return expect_false(db.is_open(), "closed");
+}
+
+![test]
+function closes() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.close();
+    return Result::Ok(());
+}

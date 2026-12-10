@@ -1,0 +1,179 @@
+///! COPY: moving many rows in or out at once, much faster than one
+///! statement a row. `Connection.copy_in` starts a `COPY ... FROM STDIN`
+///! and returns a `CopyIn` to write the data through; `Connection.copy_out`
+///! starts a `COPY ... TO STDOUT` and returns a `CopyOut` to read it from.
+///! The data is in the format the COPY names: text (tab-separated, the
+///! default), CSV, or binary.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, CopyIn, PostgresError };
+///!
+///! function load(db: mut &Connection) -> Result<u64, PostgresError> {
+///!     mut writer: CopyIn = db.copy_in("copy people(name, age) from stdin (format csv)")?;
+///!     writer.write_str("Ada,36\n")?;
+///!     writer.write_str("Grace,45\n")?;
+///!     return writer.finish();
+///! }
+///! ```
+
+namespace Postgres::copy;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+
+import Postgres::ffi;
+import Postgres::connection::{ Connection };
+import Postgres::error::{ PostgresError };
+import Postgres::rows::{ Rows };
+
+/// The data of a `COPY ... FROM STDIN`, written to the server. `finish`
+/// ends it and reports how many rows were copied; dropping it unfinished
+/// cancels the COPY, and no row of it is kept.
+public type struct CopyIn {
+    private connection: mut &Connection;
+    private finished: boolean;
+
+    internal static new(connection: mut &Connection) -> CopyIn {
+        return CopyIn { connection: connection, finished: false };
+    }
+
+    /// Send `data`, any part of the COPY's input: rows need not be whole.
+    public write(mut &this, data: &Slice<u8>) -> Result<(), PostgresError> {
+        if (data.length() == 0) {
+            return Result::Ok(());
+        }
+        // libpq takes at most 2 GiB at a time.
+        mut start: i64 = 0;
+        while (start < data.length()) {
+            mut length: i64 = data.length() - start;
+            if (length > 1073741824) {
+                length = 1073741824;
+            }
+            const sent: i32 = ffi::PQputCopyData(this.connection.handle(), (data.as_pointer() + start) as i8*,
+                                                 length as i32);
+            if (sent != 1) {
+                return Result::Err(PostgresError::from_connection(this.connection.handle()));
+            }
+            start = start + length;
+        }
+        return Result::Ok(());
+    }
+
+    /// Send `text`, any part of the COPY's input.
+    public write_str(mut &this, text: Str) -> Result<(), PostgresError> {
+        return this.write(text.as_bytes());
+    }
+
+    /// End the COPY and return how many rows it copied. The server checks
+    /// the data as it arrives, so an error in it is reported here, and no
+    /// row of the COPY is kept.
+    public finish(mut this) -> Result<u64, PostgresError> {
+        this.finished = true;
+        return this.end(null);
+    }
+
+    /// Cancel the COPY: the server keeps no row of it.
+    public cancel(mut this) -> Result<(), PostgresError> {
+        this.finished = true;
+        match (this.end("COPY cancelled by the client" as i8*)) {
+            Result::Ok(_) => { return Result::Ok(()); }
+            Result::Err(error) => {
+                // The cancellation is reported as the error it causes.
+                if (error.as_database_error().is_some()) {
+                    return Result::Ok(());
+                }
+                return Result::Err(error);
+            }
+        }
+    }
+
+    private end(&this, failure: i8*) -> Result<u64, PostgresError> {
+        const handle: mut ffi::PGconn* = this.connection.handle();
+        if (ffi::PQputCopyEnd(handle, failure) != 1) {
+            return Result::Err(PostgresError::from_connection(handle));
+        }
+        const outcome: Result<Rows, PostgresError> = this.connection.checked(ffi::PQgetResult(handle));
+        // The COPY's result is the last of its command.
+        this.connection.abandon_copy();
+        return Result::Ok(outcome?.rows_affected());
+    }
+}
+
+implement trait Drop for struct CopyIn {
+    drop(mut &this) -> void {
+        if (!this.finished) {
+            const _: Result<u64, PostgresError> = this.end("COPY abandoned by the client" as i8*);
+        }
+    }
+}
+
+/// The data of a `COPY ... TO STDOUT`, read from the server a row at a
+/// time. Dropping it before the last row reads and discards the rest.
+public type struct CopyOut {
+    private connection: mut &Connection;
+    private finished: boolean;
+
+    internal static new(connection: mut &Connection) -> CopyOut {
+        return CopyOut { connection: connection, finished: false };
+    }
+
+    /// The next row of the COPY's output, with its line ending, or `None`
+    /// once every row is read. A binary COPY's header and trailer come as
+    /// rows of their own.
+    public read_row(mut &this) -> Result<Option<Array<u8>>, PostgresError> {
+        if (this.finished) {
+            return Result::Ok(Option::None);
+        }
+        const handle: mut ffi::PGconn* = this.connection.handle();
+        mut buffer: mut i8* = null;
+        const length: i32 = ffi::PQgetCopyData(handle, &buffer, 0);
+        if (length > 0) {
+            mut row: Array<u8> = Array::with_capacity(length as i64);
+            row.append(Slice::from_raw(buffer as u8*, length as i64));
+            ffi::PQfreemem(buffer as mut void*);
+            return Result::Ok(Option::Some(row));
+        }
+        this.finished = true;
+        if (length == -2) {
+            const error: PostgresError = PostgresError::from_connection(handle);
+            this.connection.abandon_copy();
+            return Result::Err(error);
+        }
+        // The COPY is done: its result says whether it succeeded.
+        const outcome: Result<Rows, PostgresError> = this.connection.checked(ffi::PQgetResult(handle));
+        this.connection.abandon_copy();
+        outcome?;
+        return Result::Ok(Option::None);
+    }
+
+    /// Every row left, as one buffer.
+    public read_all(mut this) -> Result<Array<u8>, PostgresError> {
+        mut data: Array<u8> = Array::new();
+        loop {
+            match (this.read_row()?) {
+                Option::Some(row) => { data.append(row.as_slice()); }
+                Option::None => { break; }
+            }
+        }
+        return Result::Ok(data);
+    }
+
+    /// Every row left, as text.
+    public read_all_text(mut this) -> Result<String, PostgresError> {
+        const data: Array<u8> = this.read_all()?;
+        return match (String::from_utf8(data)) {
+            Result::Ok(text) => { Result::Ok(text) }
+            Result::Err(_) => { Result::Err(PostgresError::UnexpectedResult(String::from("COPY output that is not UTF-8 text"))) }
+        };
+    }
+}
+
+implement trait Drop for struct CopyOut {
+    drop(mut &this) -> void {
+        if (!this.finished) {
+            this.connection.abandon_copy();
+        }
+    }
+}

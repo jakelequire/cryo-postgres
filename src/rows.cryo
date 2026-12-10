@@ -1,0 +1,243 @@
+///! The rows a query returns. `Rows` holds the whole result, as the server
+///! sent it; a `Row` is one of them, and reads its columns as Cryo values.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, PostgresError, Row, Rows };
+///! import std::collections::array::{ Array };
+///! import std::collections::string::{ String };
+///!
+///! function names_older_than(db: &Connection, age: i32) -> Result<Array<String>, PostgresError> {
+///!     const rows: Rows = db.query("select name from people where age > $1 order by name", [&age])?;
+///!     mut names: Array<String> = Array::new();
+///!     for (row in rows.iter()) {
+///!         names.push(row.get::<String>("name")?);
+///!     }
+///!     return Result::Ok(names);
+///! }
+///! ```
+
+namespace Postgres::rows;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::iter::{ Iterator };
+
+import Postgres::ffi;
+import Postgres::convert::{ FromSql };
+import Postgres::error::{ PostgresError };
+import Postgres::types::{ Type };
+import Postgres::value::{ ValueRef };
+
+/// The result of a query: every row it returned, and its columns' names
+/// and types. Its memory is freed when it is dropped; the `Row`s and
+/// `ValueRef`s read from it borrow it.
+public type struct Rows {
+    private result: mut ffi::PGresult*;
+
+    internal static new(result: mut ffi::PGresult*) -> Rows {
+        return Rows { result: result };
+    }
+
+    /// How many rows there are.
+    public length(&this) -> i64 {
+        return ffi::PQntuples(this.result) as i64;
+    }
+
+    /// Whether there are no rows.
+    public is_empty(&this) -> boolean {
+        return ffi::PQntuples(this.result) == 0;
+    }
+
+    /// The row at `index` (from 0), or `None` past the last.
+    public get(&this, index: i64) -> Option<Row> {
+        if (index < 0 || index >= this.length()) {
+            return Option::None;
+        }
+        return Option::Some(Row::new(this, index as i32));
+    }
+
+    /// The first row, or `None` when there are none.
+    public first(&this) -> Option<Row> {
+        return this.get(0);
+    }
+
+    /// Every row, in order.
+    public iter(&this) -> RowIterator {
+        return RowIterator { rows: &*this, next_index: 0 };
+    }
+
+    /// How many rows the statement inserted, updated, deleted, selected,
+    /// moved, fetched or copied, as the server reported; 0 for a statement
+    /// that reports none.
+    public rows_affected(&this) -> u64 {
+        return affected_count(this.result);
+    }
+
+    /// The server's command tag: `"SELECT 3"`, `"INSERT 0 1"`.
+    public command_tag(&this) -> String {
+        return String::from_string(ffi::PQcmdStatus(this.result) as string);
+    }
+
+    // ---- columns -------------------------------------------------------
+
+    /// How many columns the result has.
+    public column_count(&this) -> i32 {
+        return ffi::PQnfields(this.result);
+    }
+
+    /// The name of the column at `position` (from 0): its `AS` name, or the
+    /// one the server chose.
+    public column_name(&this, position: i32) -> Result<String, PostgresError> {
+        this.check_column(position)?;
+        return Result::Ok(String::from_string(ffi::PQfname(this.result, position) as string));
+    }
+
+    /// Every column's name, in order.
+    public column_names(&this) -> Array<String> {
+        mut names: Array<String> = Array::new();
+        for (position in 0..this.column_count()) {
+            names.push(String::from_string(ffi::PQfname(this.result, position) as string));
+        }
+        return names;
+    }
+
+    /// The type of the column at `position` (from 0).
+    public column_type(&this, position: i32) -> Result<Type, PostgresError> {
+        this.check_column(position)?;
+        return Result::Ok(Type::from_oid(ffi::PQftype(this.result, position)));
+    }
+
+    /// The position (from 0) of the column named `name`, compared exactly:
+    /// the server has already folded unquoted names to lower case. When two
+    /// columns share the name, the first.
+    public column_position_of(&this, name: Str) -> Result<i32, PostgresError> {
+        for (position in 0..this.column_count()) {
+            if (Str::new(ffi::PQfname(this.result, position) as string) == name) {
+                return Result::Ok(position);
+            }
+        }
+        return Result::Err(PostgresError::InvalidColumnName(String::from_str(name)));
+    }
+
+    private check_column(&this, position: i32) -> Result<(), PostgresError> {
+        if (position < 0 || position >= this.column_count()) {
+            return Result::Err(PostgresError::InvalidColumnIndex(position));
+        }
+        return Result::Ok(());
+    }
+
+    // The value in column `position` of row `row`.
+    internal value_at(&this, row: i32, position: i32) -> Result<ValueRef, PostgresError> {
+        this.check_column(position)?;
+        const value_type: Type = Type::from_oid(ffi::PQftype(this.result, position));
+        if (ffi::PQgetisnull(this.result, row, position) != 0) {
+            return Result::Ok(ValueRef::new(value_type, Option::None));
+        }
+        const text: i8* = ffi::PQgetvalue(this.result, row, position);
+        const length: i64 = ffi::PQgetlength(this.result, row, position) as i64;
+        // The connection's client encoding is UTF-8, so the server's text is.
+        return Result::Ok(ValueRef::new(value_type, Option::Some(Str::from_raw(text as u8*, length))));
+    }
+}
+
+implement trait Drop for struct Rows {
+    drop(mut &this) -> void {
+        ffi::PQclear(this.result);
+    }
+}
+
+/// The rows of a `Rows`, in order, from `Rows.iter`.
+public type struct RowIterator {
+    private rows: &Rows;
+    private next_index: i64;
+}
+
+implement trait Iterator<Row> for struct RowIterator {
+    next(mut &this) -> Option<Row> {
+        const row: Option<Row> = this.rows.get(this.next_index);
+        if (row.is_some()) {
+            this.next_index = this.next_index + 1;
+        }
+        return row;
+    }
+}
+
+/// One row of a result. A column is named by its position from 0 (an
+/// `i32`) or by its name (a `Str` or `string`); the type it is read as is
+/// written on the call when nothing else says it:
+/// `row.get::<i64>(0)`, `row.get::<String>("name")`.
+public type struct Row {
+    private rows: &Rows;
+    private index: i32;
+
+    internal static new(rows: &Rows, index: i32) -> Row {
+        return Row { rows: rows, index: index };
+    }
+
+    /// The value of the column at `position`, read as `T`.
+    public get<T>(&this, position: i32) -> Result<T, PostgresError>
+where T: FromSql
+    {
+        return match (T::from_sql(this.rows.value_at(this.index, position)?)) {
+            Result::Ok(read) => { Result::Ok(read) }
+            Result::Err(reason) => { Result::Err(PostgresError::ColumnConversion(position, reason)) }
+        };
+    }
+
+    /// The value of the column named `name`, read as `T`.
+    public get<T>(&this, name: Str) -> Result<T, PostgresError>
+where T: FromSql
+    {
+        return this.get::<T>(this.rows.column_position_of(name)?);
+    }
+
+    /// The value of the column named `name`, read as `T`.
+    public get<T>(&this, name: string) -> Result<T, PostgresError>
+where T: FromSql
+    {
+        return this.get::<T>(this.rows.column_position_of(Str::new(name))?);
+    }
+
+    /// The value of the column at `position`, borrowed from the result.
+    public get_ref(&this, position: i32) -> Result<ValueRef, PostgresError> {
+        return this.rows.value_at(this.index, position);
+    }
+
+    /// The value of the column named `name`, borrowed from the result.
+    public get_ref(&this, name: Str) -> Result<ValueRef, PostgresError> {
+        return this.rows.value_at(this.index, this.rows.column_position_of(name)?);
+    }
+
+    /// The value of the column named `name`, borrowed from the result.
+    public get_ref(&this, name: string) -> Result<ValueRef, PostgresError> {
+        return this.rows.value_at(this.index, this.rows.column_position_of(Str::new(name))?);
+    }
+
+    /// Whether the column at `position` is NULL.
+    public is_null(&this, position: i32) -> Result<boolean, PostgresError> {
+        return Result::Ok(this.rows.value_at(this.index, position)?.is_null());
+    }
+
+    /// How many columns the row has.
+    public column_count(&this) -> i32 {
+        return this.rows.column_count();
+    }
+
+    /// This row's position in its result, from 0.
+    public index(&this) -> i64 {
+        return this.index as i64;
+    }
+
+    /// The result this row belongs to, for its columns' names and types.
+    public rows(&this) -> &Rows {
+        return this.rows;
+    }
+}
+
+/// The count in a result's command tag (`UPDATE 3` is 3), or 0 for a
+/// command whose tag carries none.
+internal function affected_count(result: const ffi::PGresult*) -> u64 {
+    const tuples: Str = Str::new(ffi::PQcmdTuples(result as mut ffi::PGresult*) as string);
+    return tuples.parse::<u64>().unwrap_or(0);
+}

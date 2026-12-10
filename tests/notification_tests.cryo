@@ -1,0 +1,78 @@
+![config(testing)]
+namespace notification_tests;
+
+import Postgres::{ Connection, Notification, Transaction };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function connect() -> Connection {
+    const url: String = env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+    return Connection::connect(url.as_str()).unwrap();
+}
+
+![test]
+function a_notification_reaches_a_listener() -> Result<(), TestError> {
+    const listener: Connection = connect();
+    const sender: Connection = connect();
+    listener.listen("cryo_postgres_jobs").unwrap();
+    sender.notify("cryo_postgres_jobs", "job 7").unwrap();
+    const received: Notification = listener.wait_for_notification(5000).unwrap().unwrap();
+    expect_equal(String::from_str(received.channel()), String::from("cryo_postgres_jobs"))?;
+    expect_equal(String::from_str(received.payload()), String::from("job 7"))?;
+    return expect_equal(received.process_id(), sender.backend_pid());
+}
+
+![test]
+function waiting_with_nothing_sent_times_out() -> Result<(), TestError> {
+    const listener: Connection = connect();
+    listener.listen("cryo_postgres_quiet").unwrap();
+    const received: Option<Notification> = listener.wait_for_notification(100).unwrap();
+    return expect_none(&received, "nothing arrived");
+}
+
+![test]
+function notifications_wait_to_be_read() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.listen("cryo_postgres_self").unwrap();
+    db.notify("cryo_postgres_self", "one").unwrap();
+    db.notify("cryo_postgres_self", "two").unwrap();
+    const received: Array<Notification> = db.notifications().unwrap();
+    expect_equal(received.length(), 2 as i64)?;
+    expect_equal(String::from_str(received.get_reference(1).unwrap().payload()), String::from("two"))?;
+    return expect_equal(db.notifications().unwrap().length(), 0 as i64);
+}
+
+![test]
+function a_notification_in_a_transaction_waits_for_commit() -> Result<(), TestError> {
+    mut sender: Connection = connect();
+    const listener: Connection = connect();
+    listener.listen("cryo_postgres_commit").unwrap();
+    {
+        const transaction: Transaction = sender.transaction().unwrap();
+        transaction.notify("cryo_postgres_commit", "").unwrap();
+        expect_none(&listener.wait_for_notification(200).unwrap(), "not before the commit")?;
+        transaction.commit().unwrap();
+    }
+    const received: Notification = listener.wait_for_notification(5000).unwrap().unwrap();
+    return expect_true(received.payload().is_empty(), "no payload");
+}
+
+![test]
+function unlisten_stops_delivery() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.listen("Cryo Postgres \"Mixed\"").unwrap();
+    db.notify("Cryo Postgres \"Mixed\"", "first").unwrap();
+    expect_equal(db.notifications().unwrap().length(), 1 as i64)?;
+    db.unlisten("Cryo Postgres \"Mixed\"").unwrap();
+    db.notify("Cryo Postgres \"Mixed\"", "second").unwrap();
+    expect_equal(db.notifications().unwrap().length(), 0 as i64)?;
+    db.listen("cryo_postgres_a").unwrap();
+    db.unlisten_all().unwrap();
+    db.notify("cryo_postgres_a", "third").unwrap();
+    return expect_equal(db.notifications().unwrap().length(), 0 as i64);
+}

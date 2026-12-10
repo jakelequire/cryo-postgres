@@ -1,0 +1,519 @@
+///! A connection to a PostgreSQL server: connecting, running SQL, and the
+///! state the server reports for the session.
+///!
+///! ```cryo
+///! import Postgres::{ Connection, PostgresError, Row };
+///! import std::collections::string::{ String };
+///! import std::collections::str::{ Str };
+///!
+///! function oldest(name: Str, age: i32) -> Result<String, PostgresError> {
+///!     const db: Connection = Connection::connect("host=localhost dbname=app user=app")?;
+///!     db.execute_batch("create temporary table people(name text not null, age integer)")?;
+///!     db.execute("insert into people(name, age) values ($1, $2)", [&name, &age])?;
+///!     return db.query_row("select name from people order by age desc", [],
+///!         (row: &Row) -> Result<String, PostgresError> { return row.get::<String>(0); });
+///! }
+///! ```
+
+namespace Postgres::connection;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::collections::array::{ Array };
+import std::core::hash::{ Hash };
+import std::fmt::display::{ Debug };
+import std::log::logger::{ Logger };
+import std::sync::atomic::{ Atomic, MemoryOrder };
+
+import Postgres::ffi;
+import Postgres::convert::{ ParameterList, ToSql };
+import Postgres::copy::{ CopyIn, CopyOut };
+import Postgres::error::{ PostgresError, trimmed };
+import Postgres::notification::{ Notification };
+import Postgres::rows::{ Row, Rows };
+import Postgres::statement::{ Statement };
+import Postgres::transaction::{ Savepoint, Transaction, TransactionOptions };
+import Postgres::types::{ Type };
+
+// The server's notices (`NOTICE: table "t" does not exist, skipping`) go
+// to the program's log under this area, rather than to standard error.
+const notice_log: Logger = Logger::new(Str::new("postgres"));
+
+// Results come back as text: every type has a text form, which the
+// server writes the same way for every client.
+const TEXT_RESULTS: i32 = 0;
+
+/// Where the session is with respect to transactions, as the server last
+/// reported.
+public type enum TransactionStatus with [Eq, Clone, Hash, Debug] {
+    /// Outside any transaction: each statement commits by itself.
+    Idle;
+    /// A command is running.
+    Active;
+    /// Inside a transaction that has not failed.
+    InTransaction;
+    /// Inside a transaction that has failed: every statement until the
+    /// rollback is refused.
+    Failed;
+    /// The connection is broken.
+    Unknown;
+}
+
+/// A connection to a PostgreSQL server. It is closed when it is dropped;
+/// `close` closes it early. A connection runs one command at a time and is
+/// not shared between threads; open one for each.
+public type struct Connection {
+    private handle: mut ffi::PGconn*;
+    // Numbers the statements `prepare` names, which must differ on one
+    // connection. Atomic, so a shared borrow can take the next one.
+    private statements_prepared: Atomic<u64>;
+
+    // ---- connecting ------------------------------------------------------
+
+    /// Connect as `connection_string` says: either `key=value` pairs
+    /// (`"host=localhost port=5432 dbname=app user=app password=secret"`)
+    /// or a URI (`"postgresql://app:secret@localhost:5432/app"`). Any key
+    /// libpq takes may be given (`sslmode`, `connect_timeout`,
+    /// `application_name`, `options`), and what is left out is read from
+    /// libpq's environment variables (`PGHOST`, `PGUSER`, `PGPASSWORD`)
+    /// and the password file.
+    public static connect(connection_string: Str) -> Result<Connection, PostgresError> {
+        if (connection_string.find_byte(0 as u8).is_some()) {
+            return Result::Err(PostgresError::ContainsNul(String::from_str(connection_string)));
+        }
+        mut terminated: String = String::with_null(connection_string);
+        const handle: mut ffi::PGconn* = ffi::PQconnectdb(terminated.as_pointer() as i8*);
+        if (handle == null) {
+            return Result::Err(PostgresError::Connection(String::from("libpq could not allocate a connection")));
+        }
+        if (ffi::PQstatus(handle) != ffi::ConnStatusType::CONNECTION_OK) {
+            const error: PostgresError = PostgresError::from_connection(handle);
+            ffi::PQfinish(handle);
+            return Result::Err(error);
+        }
+        // Text crosses as UTF-8 both ways, which is what `Str` holds.
+        if (ffi::PQsetClientEncoding(handle, "UTF8" as i8*) != 0) {
+            const error: PostgresError = PostgresError::from_connection(handle);
+            ffi::PQfinish(handle);
+            return Result::Err(error);
+        }
+        ffi::PQsetNoticeReceiver(handle, log_notice, null);
+        return Result::Ok(Connection { handle: handle, statements_prepared: Atomic::new(0) });
+    }
+
+    /// Close the connection, telling the server so.
+    public close(mut this) -> void {
+        ffi::PQfinish(this.handle);
+        this.handle = null;
+    }
+
+    /// Close the connection and connect again with the same settings, as
+    /// after a lost connection. Prepared statements and session settings
+    /// are gone.
+    public reset(&this) -> Result<(), PostgresError> {
+        ffi::PQreset(this.handle);
+        if (ffi::PQstatus(this.handle) != ffi::ConnStatusType::CONNECTION_OK) {
+            return Result::Err(PostgresError::from_connection(this.handle));
+        }
+        if (ffi::PQsetClientEncoding(this.handle, "UTF8" as i8*) != 0) {
+            return Result::Err(PostgresError::from_connection(this.handle));
+        }
+        return Result::Ok(());
+    }
+
+    // ---- running SQL -----------------------------------------------------
+
+    /// Run every statement in `sql`, one after another, with no parameters,
+    /// discarding any rows: for a schema, or a script. The statements run
+    /// in one implicit transaction unless the script holds its own
+    /// `BEGIN` and `COMMIT`, so an error undoes them all.
+    public execute_batch(&this, sql: Str) -> Result<(), PostgresError> {
+        mut terminated: String = this.terminated(sql)?;
+        const result: mut ffi::PGresult* = ffi::PQexec(this.handle, terminated.as_pointer() as i8*);
+        this.checked(result)?;
+        return Result::Ok(());
+    }
+
+    /// Run the one statement in `sql` with `parameters` ($1, $2, ...) and
+    /// return how many rows it inserted, updated, deleted or returned.
+    public execute(&this, sql: Str, parameters: [virtual &ToSql]) -> Result<u64, PostgresError> {
+        const rows: Rows = this.query(sql, parameters)?;
+        return Result::Ok(rows.rows_affected());
+    }
+
+    /// Run the one statement in `sql` with `parameters` ($1, $2, ...) and
+    /// return every row it returns.
+    public query(&this, sql: Str, parameters: [virtual &ToSql]) -> Result<Rows, PostgresError> {
+        mut terminated: String = this.terminated(sql)?;
+        const no_types: Array<Type> = Array::new();
+        const list: ParameterList = ParameterList::bind(parameters, &no_types)?;
+        const result: mut ffi::PGresult* = ffi::PQexecParams(this.handle, terminated.as_pointer() as i8*, list.count(),
+                                                               list.types(), list.values() as const (const i8*)*,
+                                                               list.lengths(), list.formats(), TEXT_RESULTS);
+        return this.checked(result);
+    }
+
+    /// Run the one query in `sql` with `parameters` and read its first row
+    /// through `read`; no row is `QueryReturnedNoRows`.
+    public query_row<T, F>(&this, sql: Str, parameters: [virtual &ToSql], read: F) -> Result<T, PostgresError>
+where F: (&Row) -> Result<T, PostgresError>
+    {
+        const rows: Rows = this.query(sql, parameters)?;
+        return match (rows.first()) {
+            Option::Some(row) => { read(&row) }
+            Option::None => { Result::Err(PostgresError::QueryReturnedNoRows) }
+        };
+    }
+
+    /// Run the one query in `sql` with `parameters` and read every row it
+    /// returns through `read`, stopping at the first error.
+    public query_map<T, F>(&this, sql: Str, parameters: [virtual &ToSql], read: F) -> Result<Array<T>, PostgresError>
+where F: (&Row) -> Result<T, PostgresError>
+    {
+        const rows: Rows = this.query(sql, parameters)?;
+        mut values: Array<T> = Array::with_capacity(rows.length());
+        for (row in rows.iter()) {
+            values.push(read(&row)?);
+        }
+        return Result::Ok(values);
+    }
+
+    /// Prepare the one statement in `sql` on the server, to run as often as
+    /// wanted. The server decides its parameters' types from the SQL, and
+    /// each value is sent as its parameter's type.
+    public prepare(&this, sql: Str) -> Result<Statement, PostgresError> {
+        mut terminated: String = this.terminated(sql)?;
+        const number: u64 = this.statements_prepared.fetch_add(1, MemoryOrder::Relaxed);
+        const name: String = f"cryo_postgres_statement_{number}";
+        const prepared: mut ffi::PGresult* = ffi::PQprepare(this.handle, name.as_c_string() as i8*,
+                                                             terminated.as_pointer() as i8*, 0, null);
+        this.checked(prepared)?;
+        const description: mut ffi::PGresult* = ffi::PQdescribePrepared(this.handle, name.as_c_string() as i8*);
+        match (this.checked_result(description)) {
+            Result::Ok(described) => { return Result::Ok(Statement::new(this, name, described)); }
+            Result::Err(error) => {
+                ffi::PQclear(ffi::PQclosePrepared(this.handle, name.as_c_string() as i8*));
+                return Result::Err(error);
+            }
+        }
+    }
+
+    // ---- transactions ----------------------------------------------------
+
+    /// Begin a transaction at the server's default isolation level. It
+    /// rolls back when it is dropped unless `commit` was called.
+    public transaction(mut &this) -> Result<Transaction, PostgresError> {
+        return Transaction::begin(this, TransactionOptions::new());
+    }
+
+    /// Begin a transaction as `options` say: its isolation level, and
+    /// whether it is read-only or deferrable.
+    public transaction_with(mut &this, options: TransactionOptions) -> Result<Transaction, PostgresError> {
+        return Transaction::begin(this, options);
+    }
+
+    /// Open a savepoint: a transaction that nests inside a transaction, or
+    /// begins one. It rolls back when it is dropped unless `commit` was
+    /// called.
+    public savepoint(mut &this) -> Result<Savepoint, PostgresError> {
+        return Savepoint::begin(this);
+    }
+
+    // ---- COPY ------------------------------------------------------------
+
+    /// Start `sql`, a `COPY ... FROM STDIN`, and return the writer its data
+    /// is sent through. The connection runs nothing else until the writer
+    /// is finished or dropped; dropping it without `finish` cancels the
+    /// COPY.
+    public copy_in(mut &this, sql: Str) -> Result<CopyIn, PostgresError> {
+        this.start_copy(sql, ffi::ExecStatusType::PGRES_COPY_IN)?;
+        return Result::Ok(CopyIn::new(this));
+    }
+
+    /// Start `sql`, a `COPY ... TO STDOUT`, and return the reader its data
+    /// comes through. The connection runs nothing else until every row is
+    /// read or the reader is dropped.
+    public copy_out(mut &this, sql: Str) -> Result<CopyOut, PostgresError> {
+        this.start_copy(sql, ffi::ExecStatusType::PGRES_COPY_OUT)?;
+        return Result::Ok(CopyOut::new(this));
+    }
+
+    private start_copy(&this, sql: Str, expected: ffi::ExecStatusType) -> Result<(), PostgresError> {
+        mut terminated: String = this.terminated(sql)?;
+        const result: mut ffi::PGresult* = ffi::PQexec(this.handle, terminated.as_pointer() as i8*);
+        if (result != null && ffi::PQresultStatus(result) == expected) {
+            ffi::PQclear(result);
+            return Result::Ok(());
+        }
+        // An error, or a statement that is not the COPY asked for.
+        const rows: Rows = this.checked(result)?;
+        return Result::Err(PostgresError::UnexpectedResult(f"`{rows.command_tag()}`, not a COPY"));
+    }
+
+    // ---- LISTEN and NOTIFY -----------------------------------------------
+
+    /// Start receiving the notifications sent on `channel`, read with
+    /// `notifications` or `wait_for_notification`. The channel's name is
+    /// taken exactly, case included.
+    public listen(&this, channel: Str) -> Result<(), PostgresError> {
+        const sql: String = f"LISTEN {this.escape_identifier(channel)?}";
+        return this.execute_batch(sql.as_str());
+    }
+
+    /// Stop receiving the notifications sent on `channel`.
+    public unlisten(&this, channel: Str) -> Result<(), PostgresError> {
+        const sql: String = f"UNLISTEN {this.escape_identifier(channel)?}";
+        return this.execute_batch(sql.as_str());
+    }
+
+    /// Stop receiving notifications on every channel.
+    public unlisten_all(&this) -> Result<(), PostgresError> {
+        return this.execute_batch("UNLISTEN *");
+    }
+
+    /// Send a notification on `channel` with `payload`, to every session
+    /// listening there. Inside a transaction it is sent when the
+    /// transaction commits.
+    public notify(&this, channel: Str, payload: Str) -> Result<(), PostgresError> {
+        this.execute("select pg_notify($1, $2)", [&channel, &payload])?;
+        return Result::Ok(());
+    }
+
+    /// The notifications received and not yet read, without waiting for
+    /// more. Notifications arrive whenever the connection reads from the
+    /// server, during any command, and wait here until read.
+    public notifications(&this) -> Result<Array<Notification>, PostgresError> {
+        if (ffi::PQconsumeInput(this.handle) == 0) {
+            return Result::Err(PostgresError::from_connection(this.handle));
+        }
+        mut received: Array<Notification> = Array::new();
+        loop {
+            match (this.next_notification()) {
+                Option::Some(notification) => { received.push(notification); }
+                Option::None => { break; }
+            }
+        }
+        return Result::Ok(received);
+    }
+
+    /// The next notification, waiting up to `timeout_milliseconds` for one
+    /// to arrive: `None` when none did. A negative timeout waits for as
+    /// long as it takes.
+    public wait_for_notification(&this, timeout_milliseconds: i64) -> Result<Option<Notification>, PostgresError> {
+        mut end: i64 = -1;
+        if (timeout_milliseconds >= 0) {
+            end = ffi::PQgetCurrentTimeUSec() + timeout_milliseconds * 1000;
+        }
+        loop {
+            if (ffi::PQconsumeInput(this.handle) == 0) {
+                return Result::Err(PostgresError::from_connection(this.handle));
+            }
+            match (this.next_notification()) {
+                Option::Some(notification) => { return Result::Ok(Option::Some(notification)); }
+                Option::None => { }
+            }
+            const ready: i32 = ffi::PQsocketPoll(ffi::PQsocket(this.handle), 1, 0, end);
+            if (ready == 0) {
+                return Result::Ok(Option::None);
+            }
+            if (ready < 0) {
+                return Result::Err(PostgresError::Connection(String::from("waiting on the connection's socket failed")));
+            }
+        }
+    }
+
+    private next_notification(&this) -> Option<Notification> {
+        const received: mut ffi::PGnotify* = ffi::PQnotifies(this.handle);
+        if (received == null) {
+            return Option::None;
+        }
+        const notification: Notification = Notification::new(received.be_pid,
+            String::from_string(received.relname as string), String::from_string(received.extra as string));
+        ffi::PQfreemem(received as mut void*);
+        return Option::Some(notification);
+    }
+
+    // ---- quoting ---------------------------------------------------------
+
+    /// `name` quoted as an identifier, to write into SQL where a parameter
+    /// cannot go (a table or channel name): `my "table"` becomes
+    /// `"my ""table"""`.
+    public escape_identifier(&this, name: Str) -> Result<String, PostgresError> {
+        this.terminated(name)?;
+        const quoted: mut i8* = ffi::PQescapeIdentifier(this.handle, name.as_pointer() as i8*, name.length() as u64);
+        return this.taken_escape(quoted);
+    }
+
+    /// `text` quoted as a string literal: `it's` becomes `'it''s'`. A
+    /// parameter is the better way to send a value; this is for SQL that
+    /// takes none, such as a `DO` block.
+    public escape_literal(&this, text: Str) -> Result<String, PostgresError> {
+        this.terminated(text)?;
+        const quoted: mut i8* = ffi::PQescapeLiteral(this.handle, text.as_pointer() as i8*, text.length() as u64);
+        return this.taken_escape(quoted);
+    }
+
+    private taken_escape(&this, quoted: mut i8*) -> Result<String, PostgresError> {
+        if (quoted == null) {
+            return Result::Err(PostgresError::from_connection(this.handle));
+        }
+        const text: String = String::from_string(quoted as string);
+        ffi::PQfreemem(quoted as mut void*);
+        return Result::Ok(text);
+    }
+
+    // ---- state -----------------------------------------------------------
+
+    /// Whether the connection is still good, as far as libpq knows: it
+    /// finds a lost connection only when it next talks to the server.
+    public is_open(&this) -> boolean {
+        return this.handle != null && ffi::PQstatus(this.handle) == ffi::ConnStatusType::CONNECTION_OK;
+    }
+
+    /// Where the session is with respect to transactions.
+    public transaction_status(&this) -> TransactionStatus {
+        return match (ffi::PQtransactionStatus(this.handle)) {
+            ffi::PGTransactionStatusType::PQTRANS_IDLE => { TransactionStatus::Idle }
+            ffi::PGTransactionStatusType::PQTRANS_ACTIVE => { TransactionStatus::Active }
+            ffi::PGTransactionStatusType::PQTRANS_INTRANS => { TransactionStatus::InTransaction }
+            ffi::PGTransactionStatusType::PQTRANS_INERROR => { TransactionStatus::Failed }
+            _ => { TransactionStatus::Unknown }
+        };
+    }
+
+    /// The server's version as a number: 170002 for 17.2, 180007 for 18.7.
+    public server_version(&this) -> i32 {
+        return ffi::PQserverVersion(this.handle);
+    }
+
+    /// The process ID of the server process serving this session, as
+    /// notifications and `pg_stat_activity` name it.
+    public backend_pid(&this) -> i32 {
+        return ffi::PQbackendPID(this.handle);
+    }
+
+    /// A setting the server reports to every client (`server_version`,
+    /// `TimeZone`, `DateStyle`, `application_name`, `is_superuser`), or
+    /// `None` for a name it does not report.
+    public parameter_status(&this, name: Str) -> Option<String> {
+        if (name.find_byte(0 as u8).is_some()) {
+            return Option::None;
+        }
+        mut terminated: String = String::with_null(name);
+        const value: const i8* = ffi::PQparameterStatus(this.handle, terminated.as_pointer() as i8*);
+        if (value == null) {
+            return Option::None;
+        }
+        return Option::Some(String::from_string(value as string));
+    }
+
+    /// The database connected to.
+    public database(&this) -> String {
+        return String::from_string(ffi::PQdb(this.handle) as string);
+    }
+
+    /// The user connected as.
+    public user(&this) -> String {
+        return String::from_string(ffi::PQuser(this.handle) as string);
+    }
+
+    /// The server's host name, address or socket directory, as connected to.
+    public host(&this) -> String {
+        return String::from_string(ffi::PQhost(this.handle) as string);
+    }
+
+    /// The server's port, as connected to.
+    public port(&this) -> String {
+        return String::from_string(ffi::PQport(this.handle) as string);
+    }
+
+    /// Whether the connection is encrypted with TLS.
+    public is_ssl(&this) -> boolean {
+        return ffi::PQsslInUse(this.handle) != 0;
+    }
+
+    /// The raw handle, for calling libpq (`Postgres::ffi`) directly. It stays
+    /// owned by this connection: do not finish it.
+    public handle(&this) -> mut ffi::PGconn* {
+        return this.handle;
+    }
+
+    // ---- results ---------------------------------------------------------
+
+    // `result` as `Rows` when it succeeded, or its error. A COPY the
+    // statement started is ended first, so the connection is ready for
+    // the next command.
+    internal checked(&this, result: mut ffi::PGresult*) -> Result<Rows, PostgresError> {
+        return this.checked_result(result).map((owned: mut ffi::PGresult*) -> Rows { return Rows::new(owned); });
+    }
+
+    internal checked_result(&this, result: mut ffi::PGresult*) -> Result<mut ffi::PGresult*, PostgresError> {
+        if (result == null) {
+            return Result::Err(PostgresError::from_connection(this.handle));
+        }
+        const status: ffi::ExecStatusType = ffi::PQresultStatus(result);
+        if (status == ffi::ExecStatusType::PGRES_COMMAND_OK || status == ffi::ExecStatusType::PGRES_TUPLES_OK
+                || status == ffi::ExecStatusType::PGRES_EMPTY_QUERY) {
+            return Result::Ok(result);
+        }
+        if (status == ffi::ExecStatusType::PGRES_COPY_IN || status == ffi::ExecStatusType::PGRES_COPY_OUT) {
+            ffi::PQclear(result);
+            this.abandon_copy();
+            return Result::Err(PostgresError::UnexpectedResult(String::from("a COPY; run it with copy_in or copy_out")));
+        }
+        const error: PostgresError = PostgresError::from_result(result);
+        ffi::PQclear(result);
+        return Result::Err(error);
+    }
+
+    // End a COPY that is under way, discarding its data, and read the
+    // results that follow until the connection is ready again.
+    internal abandon_copy(&this) -> void {
+        loop {
+            const result: mut ffi::PGresult* = ffi::PQgetResult(this.handle);
+            if (result == null) {
+                return;
+            }
+            const status: ffi::ExecStatusType = ffi::PQresultStatus(result);
+            ffi::PQclear(result);
+            if (status == ffi::ExecStatusType::PGRES_COPY_IN) {
+                ffi::PQputCopyEnd(this.handle, "COPY abandoned by the client" as i8*);
+            } else if (status == ffi::ExecStatusType::PGRES_COPY_OUT) {
+                mut buffer: mut i8* = null;
+                while (ffi::PQgetCopyData(this.handle, &buffer, 0) > 0) {
+                    ffi::PQfreemem(buffer as mut void*);
+                    buffer = null;
+                }
+            }
+        }
+    }
+
+    // `text` with a NUL after it, for libpq; text holding a NUL is refused,
+    // since libpq would read only up to it.
+    private terminated(&this, text: Str) -> Result<String, PostgresError> {
+        if (text.find_byte(0 as u8).is_some()) {
+            return Result::Err(PostgresError::ContainsNul(String::from_str(text)));
+        }
+        return Result::Ok(String::with_null(text));
+    }
+}
+
+implement trait Drop for struct Connection {
+    drop(mut &this) -> void {
+        if (this.handle != null) {
+            ffi::PQfinish(this.handle);
+            this.handle = null;
+        }
+    }
+}
+
+// libpq calls this with every notice and warning the server sends.
+function log_notice(argument: mut void*, result: const ffi::PGresult*) -> void {
+    const message: String = trimmed(ffi::PQresultErrorMessage(result));
+    const severity: i8* = ffi::PQresultErrorField(result, ffi::PG_DIAG_SEVERITY_NONLOCALIZED as i32);
+    if (severity != null && Str::new(severity as string) == Str::new("WARNING")) {
+        notice_log.warning(f"{message}");
+    } else {
+        notice_log.information(f"{message}");
+    }
+}

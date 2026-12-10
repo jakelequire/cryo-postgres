@@ -1,0 +1,144 @@
+![config(testing)]
+namespace documentation_tests;
+
+// The examples in the library's documentation, compiled and run, so a
+// change that breaks one is caught here.
+
+import Postgres::{ Connection, CopyIn, Notification, PostgresError, Row, Rows, SqlState, Statement, Transaction };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::env;
+import std::test::assert::{ expect_equal, expect_false, expect_none, expect_true };
+import std::test::error::{ TestError };
+
+function test_url() -> String {
+    return env::var("CRYO_POSTGRES_TEST_URL")
+        .unwrap_or(String::from("host=localhost port=54329 user=postgres dbname=cryo_postgres_test"));
+}
+
+// lib.cryo, with a temporary table and the test server.
+function age_of(url: Str, name: Str) -> Result<i32, PostgresError> {
+    const db: Connection = Connection::connect(url)?;
+    db.execute_batch("create temporary table if not exists people(name text primary key, age integer)")?;
+    const age: i32 = 36;
+    db.execute("insert into people(name, age) values ($1, $2) on conflict do nothing", [&name, &age])?;
+    return db.query_row("select age from people where name = $1", [&name],
+        (row: &Row) -> Result<i32, PostgresError> { return row.get::<i32>(0); });
+}
+
+// error.cryo
+function add_user(db: &Connection, name: Str) -> Result<boolean, PostgresError> {
+    match (db.execute("insert into users(name) values ($1)", [&name])) {
+        Result::Ok(_) => { return Result::Ok(true); }
+        Result::Err(error) => {
+            if (error.code() == Option::Some(SqlState::UNIQUE_VIOLATION)) {
+                return Result::Ok(false);
+            }
+            return Result::Err(error);
+        }
+    }
+}
+
+// connection.cryo, with a connection given.
+function oldest(db: &Connection, name: Str, age: i32) -> Result<String, PostgresError> {
+    db.execute_batch("create temporary table people(name text not null, age integer)")?;
+    db.execute("insert into people(name, age) values ($1, $2)", [&name, &age])?;
+    return db.query_row("select name from people order by age desc", [],
+        (row: &Row) -> Result<String, PostgresError> { return row.get::<String>(0); });
+}
+
+// rows.cryo
+function names_older_than(db: &Connection, age: i32) -> Result<Array<String>, PostgresError> {
+    const rows: Rows = db.query("select name from people where age > $1 order by name", [&age])?;
+    mut names: Array<String> = Array::new();
+    for (row in rows.iter()) {
+        names.push(row.get::<String>("name")?);
+    }
+    return Result::Ok(names);
+}
+
+// statement.cryo
+function add_people(db: &Connection, names: &Array<Str>) -> Result<(), PostgresError> {
+    const insert: Statement = db.prepare("insert into people(name) values ($1)")?;
+    for (name in names.iterate_references()) {
+        insert.execute([name])?;
+    }
+    return Result::Ok(());
+}
+
+// transaction.cryo
+function transfer(db: mut &Connection, from: i64, to: i64, amount: i64) -> Result<(), PostgresError> {
+    const transaction: Transaction = db.transaction()?;
+    (*transaction).execute("update accounts set balance = balance - $1 where id = $2", [&amount, &from])?;
+    (*transaction).execute("update accounts set balance = balance + $1 where id = $2", [&amount, &to])?;
+    return transaction.commit();
+}
+
+// copy.cryo
+function load(db: mut &Connection) -> Result<u64, PostgresError> {
+    mut writer: CopyIn = db.copy_in("copy people(name, age) from stdin (format csv)")?;
+    writer.write_str("Ada,36\n")?;
+    writer.write_str("Grace,45\n")?;
+    return writer.finish();
+}
+
+// notification.cryo
+function wait_for_job(db: &Connection) -> Result<Option<Notification>, PostgresError> {
+    db.listen("jobs")?;
+    return db.wait_for_notification(5000);
+}
+
+function connect() -> Connection {
+    return Connection::connect(test_url().as_str()).unwrap();
+}
+
+![test]
+function the_library_example_runs() -> Result<(), TestError> {
+    const url: String = test_url();
+    return expect_equal(age_of(url.as_str(), "Ada").unwrap(), 36);
+}
+
+![test]
+function the_error_example_runs() -> Result<(), TestError> {
+    const db: Connection = connect();
+    db.execute_batch("create temporary table users(name text unique)").unwrap();
+    expect_true(add_user(&db, "ada").unwrap(), "added")?;
+    return expect_false(add_user(&db, "ada").unwrap(), "taken");
+}
+
+![test]
+function the_connection_rows_statement_and_copy_examples_run() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    expect_equal(oldest(&db, "Edsger", 50).unwrap(), String::from("Edsger"))?;
+    expect_equal(load(&db).unwrap(), 2 as u64)?;
+    mut more: Array<Str> = Array::new();
+    more.push("Barbara");
+    add_people(&db, &more).unwrap();
+    const names: Array<String> = names_older_than(&db, 40).unwrap();
+    expect_equal(names.length(), 2 as i64)?;
+    return expect_equal(names.get_reference(0).unwrap().clone(), String::from("Edsger"));
+}
+
+![test]
+function the_transaction_example_runs() -> Result<(), TestError> {
+    mut db: Connection = connect();
+    db.execute_batch("create temporary table accounts(id int8 primary key, balance int8 check (balance >= 0)); insert into accounts values (1, 100), (2, 0);").unwrap();
+    transfer(&db, 1, 2, 30).unwrap();
+    expect_true(transfer(&db, 1, 2, 500).is_err(), "an overdraft fails")?;
+    const balance: i64 = db.query_row("select balance from accounts where id = 2", [],
+        (row: &Row) -> Result<i64, PostgresError> { return row.get::<i64>(0); }).unwrap();
+    return expect_equal(balance, 30 as i64);
+}
+
+![test]
+function the_notification_example_runs() -> Result<(), TestError> {
+    const db: Connection = connect();
+    const sender: Connection = connect();
+    db.listen("jobs").unwrap();
+    sender.notify("jobs", "go").unwrap();
+    const received: Option<Notification> = wait_for_job(&db).unwrap();
+    expect_equal(String::from_str(received.unwrap().payload()), String::from("go"))?;
+    db.unlisten_all().unwrap();
+    return expect_none(&db.wait_for_notification(50).unwrap(), "no more");
+}
