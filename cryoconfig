@@ -1,0 +1,12 @@
+[project]
+project_name = "."
+output_dir = "build"
+
+[lib]
+name = "."
+source_dir = "src"
+version = "0.1.0"
+
+[compiler]
+
+[dependencies]

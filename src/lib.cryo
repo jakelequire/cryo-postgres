@@ -1,0 +1,10 @@
+///! The `.` library.  A program that depends on it imports
+///! `Main`, the namespace this file declares; every other file of
+///! the library declares a namespace below it (`Main::<name>`).
+
+namespace Main;
+
+/// The sum of `a` and `b`.
+public function add(a: int, b: int) -> int {
+    return a + b;
+}

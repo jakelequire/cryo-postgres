@@ -1,0 +1,11 @@
+![config(testing)]
+namespace Main_tests;
+
+import Main;
+import std::test::assert::{ expect_equal };
+import std::test::error::{ TestError };
+
+![test]
+function add_sums_its_arguments() -> Result<(), TestError> {
+    return expect_equal(Main::add(2, 3), 5);
+}
