@@ -18,3 +18,11 @@ static = ["native/linux/libpq.a", "native/linux/libssl.a", "native/linux/libcryp
 system = ["pthread", "dl", "m"]
 
 [dependencies]
+
+[package]
+description = "PostgreSQL databases from Cryo: a safe, typed layer over libpq, PostgreSQL's own C client library."
+keywords = ["postgres", "postgresql", "sql", "database"]
+categories = ["databases", "ffi"]
+license = "MIT"
+repository = "https://github.com/jakelequire/cryo-postgres"
+cryo = ">=1.0.0"
